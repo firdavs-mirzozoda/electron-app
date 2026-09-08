@@ -15,7 +15,7 @@ if (process.contextIsolated) {
         })
       },
       getInfo: (url) => ipcRenderer.invoke('yt-info', url),
-      getStream: (url) => ipcRenderer.invoke('yt-stream', url),
+      getStream: (url, format) => ipcRenderer.invoke('yt-stream', url, format),
       apiSearch: (url) => ipcRenderer.invoke('api-search', url),
       download: (url, quality) => ipcRenderer.invoke('download', url, quality),
       downloading: (callback) => ipcRenderer.on('download-progress', (event, persent)=> callback(persent)), 
@@ -39,7 +39,7 @@ if (process.contextIsolated) {
         })
       },
     getInfo: (url) => ipcRenderer.invoke('yt-info', url),
-    getStream: (url) => ipcRenderer.invoke('yt-stream', url),
+    getStream: (url, format) => ipcRenderer.invoke('yt-stream', url, format),
     apiSearch: (url) => ipcRenderer.invoke('api-search', url),
     download: (url, quality) => ipcRenderer.invoke('download', url, quality),
     downloading:(callback) => ipcRenderer.on('download-progress', (event, persent)=> callback(persent))

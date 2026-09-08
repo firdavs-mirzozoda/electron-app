@@ -1,7 +1,7 @@
 <script setup>
 import { ref, reactive, onBeforeUnmount, nextTick, onMounted, onWatcherCleanup, watch, onUnmounted, computed } from 'vue'
 import SvgIcon from '@jamescoyle/vue-icon'
-import { mdiAccount, mdiMagnify, mdiToggleSwitch, mdiToggleSwitchOffOutline, mdiClose, mdiDownload, mdiPlay, mdiPause, mdiLoading, mdiSkipNext, mdiSkipPrevious, mdiCog, mdiPlus, mdiTrashCan, mdiPencil  } from '@mdi/js'
+import { mdiAccount, mdiMagnify, mdiToggleSwitch, mdiToggleSwitchOffOutline, mdiClose, mdiDownload, mdiPlay, mdiPause, mdiLoading, mdiSkipNext, mdiSkipPrevious, mdiCog, mdiPlus, mdiTrashCan, mdiPencil, mdiVolumeHigh, mdiVolumeMedium, mdiVolumeLow, mdiVolumeOff, mdiFullscreen, mdiFullscreenExit, mdiEqualizer, mdiEqualizerOutline } from '@mdi/js'
 import Hls from 'hls.js'
 
 const videoRef = ref(null)
@@ -63,6 +63,167 @@ function onVideoError() {
     console.error('video error', err && err.code, err && err.message, url.src)
 }
 
+/* ------------------------------------------------------------------ *
+ *  Volume
+ * ------------------------------------------------------------------ */
+const volume = ref(Math.min(1, Math.max(0, Number(localStorage.getItem('volume') ?? 1) || 1)))
+const muted = ref(localStorage.getItem('muted') === '1')
+
+// The element that actually carries sound: the separate <audio> for split
+// streams, otherwise the <video> itself.
+function soundEl() {
+    return url.audio ? audioEl.value : videoParams.value
+}
+
+function applyVolume() {
+    const el = soundEl()
+    if (el) {
+        el.volume = volume.value
+        el.muted = muted.value
+    }
+    // the muted <video> of a split stream must stay muted regardless
+    if (url.audio && videoParams.value) videoParams.value.muted = true
+    try {
+        localStorage.setItem('volume', String(volume.value))
+        localStorage.setItem('muted', muted.value ? '1' : '0')
+    } catch (e) { /* noop */ }
+}
+
+function toggleMute() {
+    muted.value = !muted.value
+    applyVolume()
+}
+
+const volIcon = computed(() => {
+    if (muted.value || volume.value === 0) return mdiVolumeOff
+    if (volume.value < 0.33) return mdiVolumeLow
+    if (volume.value < 0.7) return mdiVolumeMedium
+    return mdiVolumeHigh
+})
+
+/* ------------------------------------------------------------------ *
+ *  Equalizer / audio visualiser
+ * ------------------------------------------------------------------ */
+const eqCanvas = ref(null)
+const eqEnabled = ref(localStorage.getItem('eq-off') !== '1')
+let audioCtx = null
+let analyser = null
+let mediaSrcNode = null
+let routedEl = null
+let eqData = null
+let eqRAF = 0
+let eqPeaks = null
+
+// Route a media element's audio through an AnalyserNode (kept wired to the
+// speakers). Cross-origin media without valid CORS produces silent (zero) data —
+// drawEq() falls back to a decorative animation in that case.
+function routeAudio(el) {
+    if (!el) return
+    const Ctx = window.AudioContext || window.webkitAudioContext
+    if (!Ctx) return
+    try {
+        if (!audioCtx) {
+            audioCtx = new Ctx()
+            analyser = audioCtx.createAnalyser()
+            analyser.fftSize = 512
+            analyser.smoothingTimeConstant = 0.82
+            analyser.connect(audioCtx.destination)
+            eqData = new Uint8Array(analyser.frequencyBinCount)
+        }
+        if (routedEl !== el) {
+            if (mediaSrcNode) { try { mediaSrcNode.disconnect() } catch (e) { /* noop */ } }
+            mediaSrcNode = audioCtx.createMediaElementSource(el)
+            mediaSrcNode.connect(analyser)
+            routedEl = el
+        }
+        if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => { /* noop */ })
+    } catch (e) {
+        console.warn('audio routing failed:', e && e.message)
+    }
+}
+
+function startEq() {
+    if (eqRAF) return
+    const loop = () => {
+        eqRAF = requestAnimationFrame(loop)
+        drawEq()
+    }
+    loop()
+}
+
+function stopEq() {
+    cancelAnimationFrame(eqRAF)
+    eqRAF = 0
+}
+
+function drawEq() {
+    const c = eqCanvas.value
+    if (!c) return
+    const ctx = c.getContext('2d')
+    const dpr = window.devicePixelRatio || 1
+    const w = c.clientWidth
+    const h = c.clientHeight
+    if (!w || !h) return
+    if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+        c.width = Math.round(w * dpr)
+        c.height = Math.round(h * dpr)
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.clearRect(0, 0, w, h)
+    if (!eqEnabled.value) return
+
+    const BARS = Math.max(28, Math.min(72, Math.floor(w / 12)))
+    if (!eqPeaks || eqPeaks.length !== BARS) eqPeaks = new Float32Array(BARS)
+
+    let live = false
+    if (analyser) {
+        analyser.getByteFrequencyData(eqData)
+        for (let i = 4; i < eqData.length; i += 8) { if (eqData[i]) { live = true; break } }
+    }
+    const t = performance.now() / 1000
+    const gap = w / BARS
+    for (let i = 0; i < BARS; i++) {
+        let v
+        if (live) {
+            const idx = Math.floor(Math.pow(i / BARS, 1.45) * (eqData.length * 0.68)) + 1
+            v = (eqData[idx] || 0) / 255
+            v = Math.pow(v, 0.9)
+        } else if (isPlay.value) {
+            const a = Math.sin(t * 2.4 + i * 0.55)
+            const b = Math.sin(t * 6.1 + i * 0.9)
+            v = 0.10 + 0.34 * (a * a) + 0.18 * (b * b)
+        } else {
+            v = 0.025
+        }
+        // falling-peak smoothing
+        eqPeaks[i] = v > eqPeaks[i] ? v : eqPeaks[i] * 0.92 + v * 0.08
+        const bh = Math.max(2, eqPeaks[i] * h)
+        const x = i * gap
+        const grad = ctx.createLinearGradient(0, h, 0, h - bh)
+        grad.addColorStop(0, 'rgba(56,189,248,0.10)')
+        grad.addColorStop(0.55, 'rgba(56,189,248,0.55)')
+        grad.addColorStop(1, 'rgba(129,236,255,0.95)')
+        ctx.fillStyle = grad
+        const bw = gap * 0.62
+        ctx.fillRect(x + (gap - bw) / 2, h - bh, bw, bh)
+    }
+}
+
+function toggleEq() {
+    eqEnabled.value = !eqEnabled.value
+    try { localStorage.setItem('eq-off', eqEnabled.value ? '0' : '1') } catch (e) { /* noop */ }
+    if (eqEnabled.value) startEq()
+}
+
+/* controls auto-hide */
+const controlsShown = ref(true)
+let idleTimer = 0
+function pokeControls() {
+    controlsShown.value = true
+    clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => { if (isPlay.value) controlsShown.value = false }, 2600)
+}
+
 
 const path = ref(mdiToggleSwitch)
 const search = ref('')
@@ -88,7 +249,8 @@ const audioEl = ref(null)
 const url = reactive({
     src: '',
     id: 'closed',
-    audio: ''
+    audio: '',
+    title: ''
 })
 
 const searchlist = ref(JSON.parse(localStorage.getItem('searchList')) || [])
@@ -143,7 +305,30 @@ const RUTUBE_SITE = {
     scrape: {}
 }
 
-const BUILTIN_SITES = [YOUTUBE_SITE, RUTUBE_SITE]
+// Built-in. VK search needs a login, so the only unauthenticated-ish path is the
+// official API — the user must paste their own access_token (vk.com/dev →
+// Standalone app → Implicit Flow, scope=video) into this site's settings.
+const VK_SITE = {
+    id: 'vk',
+    name: 'VK Видео',
+    builtin: true,
+    homeUrl: 'https://vkvideo.ru',
+    zoom: 0.25,
+    // Prefer VK's plain progressive muxed mp4 ladder (url1080..url360) — a single
+    // file that plays directly, no HLS / split-audio. VK caps 1080p at a low
+    // bitrate (~0.8 Mbps), so that is as sharp as VK stores it.
+    ytdlpFormat: 'url1080/url720/url480/url360/b[height<=1080]/b',
+    search: {
+        mode: 'api',
+        apiUrl: 'https://api.vk.com/method/video.search?q={q}&count=40&v=5.199&access_token=vk1.a.54Ko_klkRtxU7Fpl1vq5HfCsRktquvRcsCbYXy7Srj_o_ZWs-e9L4OrwihbYIUju0NVZRf65gSopHW8l-Oy9dhL0MwvD5zsPFpcDWjlp4zkk8RBw3SliYrkbCDEMBtCFWVnN-i3PMkTm_YUBUY0jAojc8W4cFQ4dziq29SblmV4_i4_Y72xp3W6OqoHLDQDO_CdFSoGwbRdWoZAYgoe1XQ',
+        resultsPath: 'response.items',
+        // VK API has no ready video URL — build the canonical one from the parts.
+        map: { idTemplate: 'https://vkvideo.ru/video{owner_id}_{id}', title: 'title', img: 'image.0.url', duration: 'duration' }
+    },
+    scrape: {}
+}
+
+const BUILTIN_SITES = [YOUTUBE_SITE, RUTUBE_SITE, VK_SITE]
 const BUILTIN_IDS = BUILTIN_SITES.map((s) => s.id)
 
 const SITES_KEY = 'sites'
@@ -218,20 +403,35 @@ function fmtDuration(v) {
 
 async function searchViaApi(site, query) {
     const cfg = site.search
+    if (/PASTE_\w*TOKEN/.test(cfg.apiUrl)) {
+        throw new Error('нужен access_token — вставь его в настройках сайта')
+    }
     const apiUrl = cfg.apiUrl.replace('{q}', encodeURIComponent(query))
     // Routed through the main process — site APIs reject cross-site browser fetch.
     const json = await window.api.apiSearch(apiUrl)
+    if (json && json.error) {
+        throw new Error(json.error.error_msg || json.error.message || 'API error')
+    }
     const arr = getPath(json, cfg.resultsPath)
     if (!Array.isArray(arr)) throw new Error('resultsPath не указывает на массив')
     const map = cfg.map || {}
+    // idTemplate: "https://site/video{owner_id}_{id}" with {field} placeholders
+    // filled from the item — for APIs that don't return a ready video URL.
+    const itemId = (r) =>
+        map.idTemplate
+            ? map.idTemplate.replace(/\{([^}]+)\}/g, (_, k) => {
+                  const v = getPath(r, k.trim())
+                  return v == null ? '' : String(v)
+              })
+            : String(getPath(r, map.id) || '')
     return arr
         .map((r) => ({
-            id: String(getPath(r, map.id) || ''),
+            id: itemId(r),
             title: String(getPath(r, map.title) || '').trim(),
             img: String(getPath(r, map.img) || ''),
             durations: fmtDuration(map.duration ? getPath(r, map.duration) : '')
         }))
-        .filter((v) => v.id)
+        .filter((v) => v.id && !/\{[^}]+\}/.test(v.id))
 }
 
 /* ------------------------------------------------------------------ *
@@ -448,6 +648,7 @@ function blankSite() {
         name: '',
         homeUrl: '',
         zoom: 0.25,
+        ytdlpFormat: '',
         search: {
             mode: 'url',
             urlTemplate: '',
@@ -455,7 +656,7 @@ function blankSite() {
             submitSelector: '',
             apiUrl: '',
             resultsPath: 'results',
-            map: { id: '', title: '', img: '', duration: '' }
+            map: { id: '', idTemplate: '', title: '', img: '', duration: '' }
         },
         scrape: {
             cardSelector: '',
@@ -477,7 +678,15 @@ function openAddSite() {
 }
 
 function openEditSite(site) {
-    editing.value = JSON.parse(JSON.stringify(site))
+    // Merge onto a blank so every form field is defined even for old configs.
+    const base = blankSite()
+    const src = JSON.parse(JSON.stringify(site))
+    editing.value = {
+        ...base,
+        ...src,
+        search: { ...base.search, ...src.search, map: { ...base.search.map, ...(src.search && src.search.map) } },
+        scrape: { ...base.scrape, ...src.scrape }
+    }
     testResult.value = null
 }
 
@@ -493,11 +702,12 @@ function saveSite() {
         return
     }
     if (d.search.mode === 'api') {
-        if (!d.search.apiUrl.includes('{q}') || !d.search.map.id.trim()) {
-            alert('Для API: нужен URL с {q} и поле «id (ссылка на видео)»')
+        const m = d.search.map || {}
+        if (!d.search.apiUrl.includes('{q}') || (!(m.id || '').trim() && !(m.idTemplate || '').trim())) {
+            alert('Для API: нужен URL с {q} и поле «id» или «id-шаблон»')
             return
         }
-    } else if (!d.scrape.cardSelector.trim()) {
+    } else if (!(d.scrape.cardSelector || '').trim()) {
         alert('Укажи «Селектор карточки»')
         return
     }
@@ -547,19 +757,19 @@ async function testSite() {
 
 
 
-let score = ref(0)
+const score = ref(0)
 async function getVideo(item) {
     if (!item || !item.id) return
     const start = item.id.indexOf('/')
     const end = item.id.indexOf('&')
-    score = videos.value.findIndex(v => v.id == item.id)
+    score.value = videos.value.findIndex(v => v.id == item.id)
     const id = end === -1 ? item.id.slice(start + 1) : item.id.slice(start + 1, end)
     loading.value = true
     showVideo.value = false
 
     let source
     try {
-        source = await window.api.getStream(item.id)
+        source = await window.api.getStream(item.id, activeSite.value?.ytdlpFormat)
     } catch (e) {
         source = { success: false, error: 'Не удалось получить видео', detailing: String(e?.message || e) }
     }
@@ -578,15 +788,30 @@ async function getVideo(item) {
     // Switch sources together. When showVideo flips to true the <video> mounts
     // with autoplay and its @play handler starts and syncs the <audio> track.
     url.id = id
+    url.title = item.title || ''
     url.audio = source.audio || ''
     url.src = source.video
 
     isPlay.value = true
     showVideo.value = true
+    controlsShown.value = true
     await nextTick()
     attachSource()
+    applyVolume()
+    routeAudio(soundEl())
+    startEq()
+    pokeControls()
     syncAudio(true)
   }
+
+function playNext() {
+    const i = videos.value.findIndex((v) => url.id && url.id !== 'closed' && v.id.includes(url.id))
+    if (i > -1 && i < videos.value.length - 1) getVideo(videos.value[i + 1])
+}
+function playPrev() {
+    const i = videos.value.findIndex((v) => url.id && url.id !== 'closed' && v.id.includes(url.id))
+    if (i > 0) getVideo(videos.value[i - 1])
+}
 
 // Keep the separate audio track (when the stream is split video + audio) glued
 // to the <video> element that drives playback.
@@ -606,6 +831,8 @@ function syncAudio(force) {
 
 function onVideoPlay() {
     isPlay.value = true
+    applyVolume()
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => { /* noop */ })
     const a = audioEl.value
     if (a && url.audio) {
         syncAudio(true)
@@ -634,8 +861,8 @@ function play(e){
     time.value = e.target.currentTime
     duration.value = e.target.duration
     syncAudio(false)
-    if (e.target.currentTime == e.target.duration) {
-        getVideo(videos.value[++score])
+    if (e.target.duration && e.target.currentTime >= e.target.duration - 0.4) {
+        playNext()
     }
 }
 
@@ -670,13 +897,25 @@ window.api.downloading((persent) => {
 
 function close(){
     url.id = 'closed'
+    url.title = ''
     showVideo.value = false
     isPlay.value = false
     const a = audioEl.value
     if (a) { a.pause(); a.currentTime = 0 }
     if (hls) { try { hls.destroy() } catch (e) { /* noop */ } hls = null }
     hlsActive.value = false
+    stopEq()
+    clearTimeout(idleTimer)
+    controlsShown.value = true
+    if (audioCtx && audioCtx.state === 'running') audioCtx.suspend().catch(() => { /* noop */ })
 }
+
+onBeforeUnmount(() => {
+    stopEq()
+    try { if (mediaSrcNode) mediaSrcNode.disconnect() } catch (e) { /* noop */ }
+    try { if (audioCtx) audioCtx.close() } catch (e) { /* noop */ }
+    if (hls) { try { hls.destroy() } catch (e) { /* noop */ } }
+})
 
 onMounted(() => {
     const webview = document.querySelector('#webview')
@@ -690,11 +929,11 @@ onMounted(() => {
 
 
 
-const isChangeSize = ref(localStorage.getItem('size-mode'))
+const isChangeSize = ref(localStorage.getItem('size-mode') === '1')
 
-function fullScreen(e) {
-    isChangeSize.value = !isChangeSize.value 
-    localStorage.setItem('size-mode', isChangeSize.value)
+function fullScreen() {
+    isChangeSize.value = !isChangeSize.value
+    try { localStorage.setItem('size-mode', isChangeSize.value ? '1' : '0') } catch (e) { /* noop */ }
 }
 
 const allSearchList = JSON.parse(localStorage.getItem("searchList")) || [];
@@ -720,6 +959,14 @@ function addZero(num) {
     return num <= 9 ? '0'+ num: num
 }
 
+function fmtTime(sec) {
+    sec = Math.max(0, Math.floor(sec || 0))
+    const h = Math.floor(sec / 3600)
+    const m = Math.floor((sec % 3600) / 60)
+    const s = sec % 60
+    return h ? `${h}:${addZero(m)}:${addZero(s)}` : `${m}:${addZero(s)}`
+}
+
 function handlePlay() {
     isPlay.value = !isPlay.value;
     const videoMode = document.querySelector('#video')
@@ -731,24 +978,31 @@ function handlePlay() {
     }
 }
 
+const hoverPct = ref(-1)
 function handleProgressPosition(e){
-    const multivideo = document.querySelector('#multivideo')
-    const position = (e.offsetX / e.target.clientWidth) * duration.value
-    if (e.type == 'click' && document.getElementById('video').src) {
-        videoParams.value.currentTime = position
-        syncAudio(true)
-        e.target.querySelector('span').style.width = e.offsetX + 'px'
-    } else if (e.type == 'mousemove') {
-        multivideo.style.display = 'flex'
-        multivideo.style.left = e.offsetX  + 'px'
-        // e.target.querySelector('span').style.width = e.offsetX + 'px' 
-        multivideo.currentTime = position
-    } else if (e.type == 'mouseleave') {
-        multivideo.style.display = 'none'
-        // e.target.querySelector('span').style.width = '' 
+    const bar = e.currentTarget
+    const rect = bar.getBoundingClientRect()
+    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width))
+    const position = ratio * duration.value
+    const multivideo = bar.querySelector('#multivideo')
 
+    if (e.type === 'click') {
+        const v = videoParams.value
+        if (v && duration.value) {
+            v.currentTime = position
+            syncAudio(true)
+        }
+    } else if (e.type === 'mousemove') {
+        hoverPct.value = ratio * 100
+        if (multivideo && !hlsActive.value && url.src) {
+            multivideo.style.display = 'block'
+            multivideo.style.left = Math.min(rect.width - 80, Math.max(80, ratio * rect.width)) + 'px'
+            try { multivideo.currentTime = position } catch (err) { /* noop */ }
+        }
+    } else if (e.type === 'mouseleave') {
+        hoverPct.value = -1
+        if (multivideo) multivideo.style.display = 'none'
     }
-    
 }
     
 
@@ -823,70 +1077,79 @@ function selectSearch(selected) {
         </div>
     </div>
 
-    <div @dblclick="fullScreen" v-if="showVideo"
-        :style="{
-            minWidth: isChangeSize ? '300px' : '100vw',
-            height: isChangeSize ? '250px' : '100vh',
-            right: isChangeSize ? '15px' : '0',
-            bottom: isChangeSize ? '10px' : '0'
-        }"
-        :data-items = "isChangeSize"
-        style = "
-            position: fixed;
-            background-color: black;
-            z-index : 1000;
-            opacity : 1;
-            display : flex;
-            align-items : center;
-            justify-content : center;
-            "
-            id="player">
-         <video playsinline id="video" ref="videoParams"
-         @timeupdate="play" @play="onVideoPlay" @playing="onVideoPlay" @pause="onVideoPause"
-         @seeked="syncAudio(true)" @ratechange="syncAudio(true)" @waiting="onVideoWaiting"
-         @error="onVideoError"
-         :muted="!!url.audio"
-         style="width: 100%; height: 100%;" autoplay
-         >
-        </video>
-        <audio v-if="url.audio" ref="audioEl" :src="url.audio" preload="auto" style="display: none;"></audio>
+    <div v-if="showVideo" id="player" class="player" :class="{ mini: isChangeSize, idle: !controlsShown && isPlay }"
+        @mousemove="pokeControls" @mouseleave="controlsShown = isPlay ? false : true" @dblclick="fullScreen">
 
-        <div style="width: 95%; position: absolute; bottom: 50px; display: flex; justify-content: space-between; color: white;">
-            <span style="text-shadow: 0 0 3px black;">{{addZero(parseInt(time / 60))}}:{{addZero(parseInt(time % 60))}}</span>
-            <span style="text-shadow: 0 0 3px black;">{{addZero(parseInt(duration / 60))}}:{{addZero(parseInt(duration % 60))}}</span>
-        </div>
-        <video id="multivideo" :src="hlsActive ? undefined : (url.src || undefined)" style="position: absolute; z-index: 2; bottom: 65px; max-width: 150px; display: none; height: 80px; border: 1px solid white;"></video>
-        <div id="progress" @dblclick.stop @click="handleProgressPosition" @mousemove="handleProgressPosition" @mouseleave="handleProgressPosition" style="cursor: pointer; width: 100%; height: 7px; background: rgba(0,0,0,0.2); position: absolute; bottom: 45px; left: 0;">
-            <span style="pointer-events: none; position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: rgba(255, 255, 255, .6);" :style="`width: ${time * 100 / duration}%;`"></span>
-        </div>
-        <div style="display: flex; flex-direction: row; color: green; position: absolute; right: 10px; bottom: 10px;">
-             <button style="
-             background-color: green; display: flex;
-             justify-content: center; border: none; color: white;
-              align-items: center; font-size: 18px;"><svg-icon type="mdi" viewBox="0 0 24 24" width="20" height="20" fill="white" :path="mdiDownload"></svg-icon></button>
-            <select @dblclick.stop @change="downloadFile(videos[score], $event.target.value)" name="quality" style="appearance: none; padding: 5px 10px; border: 1px solid #ccc;
-             background-color: transparent; outline: none; border-color: green;color: white;">
-                <option  v-for="(quality, i) in qualities" :key="i" style="color: green; background-color: transparent;">{{quality}}p</option>
-            </select>    
-        </div>
-        <button @click="close" style="position: absolute; cursor: pointer; top: 15px; right: 10px; border:none; background: transparent; color: white;
-         font-weight: 700; font-size: 28px; transform: scale(1.1); z-index: 1100;">
-            <svg-icon type="mdi" :path="mdiClose"></svg-icon> 
+        <video playsinline id="video" ref="videoParams" class="player-video" crossorigin="anonymous" autoplay
+            @timeupdate="play" @play="onVideoPlay" @playing="onVideoPlay" @pause="onVideoPause"
+            @seeked="syncAudio(true)" @ratechange="syncAudio(true)" @waiting="onVideoWaiting" @error="onVideoError"
+            :muted="!!url.audio || muted"></video>
+        <audio v-if="url.audio" ref="audioEl" :src="url.audio" crossorigin="anonymous" preload="auto"></audio>
+
+        <canvas ref="eqCanvas" class="player-eq" :hidden="!eqEnabled || isChangeSize"></canvas>
+
+        <!-- click surface -->
+        <div class="player-tap" @click="handlePlay" @dblclick.stop="fullScreen"></div>
+
+        <button v-if="!isPlay" class="player-bigplay" @click.stop="handlePlay">
+            <svg-icon type="mdi" width="42" height="42" fill="currentColor" :path="mdiPlay" />
         </button>
-        <div :style="score > videos.length ? 'color: black;':''" @dblclick.stop @click="getVideo(videos[++score])" style="position: absolute; left: 65%; top: 50%; transform: translate(-50%, -50%); cursor: pointer;" :title="videos[++score]?  videos[++score].title:''">
-            <svg-icon viewBox="0 0 24 24" width="48" height="48" fill="white" :path="mdiSkipNext">
-            </svg-icon>
+
+        <div class="player-scrim top"></div>
+        <div class="player-scrim bottom"></div>
+
+        <div class="player-top">
+            <span class="player-title" :title="url.title">{{ url.title }}</span>
+            <div class="player-top-btns">
+                <button class="pbtn" :class="{ on: eqEnabled }" title="Эквалайзер" @click.stop="toggleEq">
+                    <svg-icon type="mdi" width="20" height="20" fill="currentColor" :path="eqEnabled ? mdiEqualizer : mdiEqualizerOutline" />
+                </button>
+                <button class="pbtn" :title="isChangeSize ? 'Развернуть' : 'Свернуть в угол'" @click.stop="fullScreen">
+                    <svg-icon type="mdi" width="20" height="20" fill="currentColor" :path="isChangeSize ? mdiFullscreen : mdiFullscreenExit" />
+                </button>
+                <button class="pbtn" title="Закрыть" @click.stop="close">
+                    <svg-icon type="mdi" width="20" height="20" fill="currentColor" :path="mdiClose" />
+                </button>
+            </div>
         </div>
-        <div @dblclick.stop @click="handlePlay" style="position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); cursor: pointer;">
-            <svg-icon style="pointer-events: none;" viewBox="0 0 24 24" width="58" height="58" fill="white" :path="videos.find(item => videos[score].id == item.id) && isPlay ? mdiPause: mdiPlay">
-            </svg-icon>
+
+        <div class="player-bottom">
+            <div class="player-seek" @click.stop="handleProgressPosition" @mousemove="handleProgressPosition" @mouseleave="handleProgressPosition">
+                <div class="player-seek-track">
+                    <div class="player-seek-hover" v-show="hoverPct >= 0" :style="{ width: hoverPct + '%' }"></div>
+                    <div class="player-seek-fill" :style="{ width: (duration ? time / duration * 100 : 0) + '%' }"></div>
+                    <div class="player-seek-knob" :style="{ left: (duration ? time / duration * 100 : 0) + '%' }"></div>
+                </div>
+                <video id="multivideo" muted :src="hlsActive ? undefined : (url.src || undefined)"></video>
+            </div>
+
+            <div class="player-row">
+                <button class="pbtn" title="Предыдущее" @click.stop="playPrev"><svg-icon type="mdi" width="24" height="24" fill="currentColor" :path="mdiSkipPrevious" /></button>
+                <button class="pbtn play" title="Пауза/Плей" @click.stop="handlePlay"><svg-icon type="mdi" width="30" height="30" fill="currentColor" :path="isPlay ? mdiPause : mdiPlay" /></button>
+                <button class="pbtn" title="Следующее" @click.stop="playNext"><svg-icon type="mdi" width="24" height="24" fill="currentColor" :path="mdiSkipNext" /></button>
+
+                <div class="player-vol">
+                    <button class="pbtn" @click.stop="toggleMute"><svg-icon type="mdi" width="22" height="22" fill="currentColor" :path="volIcon" /></button>
+                    <input class="player-vol-range" type="range" min="0" max="1" step="0.02"
+                        :value="muted ? 0 : volume"
+                        @input="volume = Number($event.target.value); muted = false; applyVolume()" @click.stop />
+                </div>
+
+                <span class="player-time">{{ fmtTime(time) }} <span class="dim">/ {{ fmtTime(duration) }}</span></span>
+
+                <span class="player-spacer"></span>
+
+                <div class="player-dl">
+                    <svg-icon type="mdi" width="18" height="18" fill="currentColor" :path="mdiDownload" />
+                    <select @click.stop @change="downloadFile(videos[score], $event.target.value); $event.target.selectedIndex = 0">
+                        <option value="" hidden>скачать</option>
+                        <option v-for="q in qualities" :key="q" :value="q">{{ q }}p</option>
+                    </select>
+                </div>
+
+                <button class="pbtn" title="Размер" @click.stop="fullScreen"><svg-icon type="mdi" width="22" height="22" fill="currentColor" :path="isChangeSize ? mdiFullscreen : mdiFullscreenExit" /></button>
+            </div>
         </div>
-        <div :style="score < 1 ? 'color: black;':''" @dblclick.stop @click="getVideo(videos[--score])" style="position: absolute; left: 35%; top: 50%; transform: translate(-50%, -50%); cursor: pointer;" :title="videos[--score]?  videos[--score].title:''">
-            <svg-icon viewBox="0 0 24 24" width="48" height="48" fill="white" :path="mdiSkipPrevious ">
-            </svg-icon>
-        </div>
-         <button @dblclick.stop @click="fullScreen" style="position: absolute; cursor: pointer; top: 11px; right: 50px; border:none; background: transparent; color: white;
-         font-weight: 700; font-size: 23px; transform: scale(1); z-index: 1100;">&#9974;</button>
     </div>
     <div v-if="loading" style="background-color: rgba(0, 0, 0, .6); width: 100vw; height: 100vh; position: fixed; 
         display: flex; align-items: center; justify-content: center;">
@@ -978,10 +1241,12 @@ function selectSearch(selected) {
                     <label>Путь к массиву результатов
                         <input v-model="editing.search.resultsPath" placeholder="results  (или data.items)" />
                     </label>
-                    <label class="row"><span>id (ссылка на видео)</span><input v-model="editing.search.map.id" placeholder="video_url" /></label>
+                    <label class="row"><span>id (поле-ссылка)</span><input v-model="editing.search.map.id" placeholder="video_url" /></label>
+                    <label class="row"><span>id-шаблон</span><input v-model="editing.search.map.idTemplate" placeholder="https://site/video{owner_id}_{id}" /></label>
                     <label class="row"><span>заголовок</span><input v-model="editing.search.map.title" placeholder="title" /></label>
-                    <label class="row"><span>превью</span><input v-model="editing.search.map.img" placeholder="thumbnail_url" /></label>
+                    <label class="row"><span>превью</span><input v-model="editing.search.map.img" placeholder="thumbnail_url  (или image.0.url)" /></label>
                     <label class="row"><span>длительность</span><input v-model="editing.search.map.duration" placeholder="duration (сек)" /></label>
+                    <p class="hint" style="margin: 2px 0 0;">Заполни либо «id», либо «id-шаблон» ({поля} из ответа API).</p>
                 </fieldset>
 
                 <fieldset v-else>
@@ -1005,6 +1270,10 @@ function selectSearch(selected) {
                         <label class="chk"><input type="checkbox" v-model="editing.scrape.scrollToLoad" /> подгружать скроллом</label>
                     </label>
                 </fieldset>
+
+                <label>Формат yt-dlp (необязательно)
+                    <input v-model="editing.ytdlpFormat" placeholder="напр. b[vcodec!=none][acodec!=none]/b — если поток не играет" />
+                </label>
 
                 <div class="test-box" v-if="testResult">
                     <span v-if="testResult.error" class="err">Ошибка: {{ testResult.error }}</span>
@@ -1372,8 +1641,236 @@ function selectSearch(selected) {
     margin: 0;
 }
 
-#player {
-    transition: all .2s ease-in-out;
+/* ---------------- player ---------------- */
+.player {
+    position: fixed;
+    inset: 0;
+    background: #000;
+    z-index: 1000;
+    overflow: hidden;
+    transition: inset .22s ease, width .22s ease, height .22s ease, border-radius .22s ease;
 }
+.player.mini {
+    inset: auto 16px 16px auto;
+    width: 380px;
+    height: 224px;
+    border-radius: 12px;
+    box-shadow: 0 16px 50px rgba(0, 0, 0, 0.55);
+}
+.player.idle { cursor: none; }
+.player.idle .player-top,
+.player.idle .player-bottom,
+.player.idle .player-scrim { opacity: 0; pointer-events: none; }
+
+.player-video {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #000;
+}
+
+.player-eq {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100%;
+    height: 33%;
+    max-height: 150px;
+    pointer-events: none;
+    z-index: 2;
+}
+
+.player-tap { position: absolute; inset: 0; z-index: 3; }
+
+.player-scrim {
+    position: absolute;
+    left: 0;
+    right: 0;
+    z-index: 4;
+    pointer-events: none;
+    transition: opacity .2s ease;
+}
+.player-scrim.top { top: 0; height: 88px; background: linear-gradient(rgba(0,0,0,0.6), transparent); }
+.player-scrim.bottom { bottom: 0; height: 150px; background: linear-gradient(transparent, rgba(0,0,0,0.75)); }
+
+.player-bigplay {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    z-index: 6;
+    width: 74px;
+    height: 74px;
+    border-radius: 50%;
+    border: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    background: rgba(20, 20, 20, 0.55);
+    backdrop-filter: blur(4px);
+    cursor: pointer;
+    padding-left: 4px;
+}
+.player-bigplay:hover { background: rgba(56, 189, 248, 0.85); }
+
+.player-top {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 7;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 14px;
+    color: #fff;
+    transition: opacity .2s ease;
+}
+.player-title {
+    flex: 1;
+    font-size: 14px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
+}
+.player-top-btns { display: flex; gap: 2px; }
+
+.player-bottom {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 7;
+    padding: 6px 14px 12px;
+    color: #fff;
+    transition: opacity .2s ease;
+}
+
+.player-seek {
+    position: relative;
+    padding: 10px 0;
+    cursor: pointer;
+}
+.player-seek-track {
+    position: relative;
+    height: 4px;
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.28);
+    transition: height .12s ease;
+}
+.player-seek:hover .player-seek-track { height: 6px; }
+.player-seek-hover,
+.player-seek-fill {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    border-radius: 3px;
+}
+.player-seek-hover { background: rgba(255, 255, 255, 0.25); }
+.player-seek-fill { background: #38bdf8; }
+.player-seek-knob {
+    position: absolute;
+    top: 50%;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: #38bdf8;
+    transform: translate(-50%, -50%);
+    opacity: 0;
+    transition: opacity .12s ease;
+}
+.player-seek:hover .player-seek-knob { opacity: 1; }
+
+#multivideo {
+    position: absolute;
+    bottom: 22px;
+    left: 0;
+    width: 150px;
+    height: 85px;
+    display: none;
+    transform: translateX(-50%);
+    border-radius: 6px;
+    border: 2px solid rgba(255, 255, 255, 0.85);
+    background: #000;
+    pointer-events: none;
+    object-fit: cover;
+}
+
+.player-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 2px;
+}
+.pbtn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    background: transparent;
+    color: #fff;
+    cursor: pointer;
+    padding: 7px;
+    border-radius: 8px;
+    opacity: 0.9;
+    transition: background .15s ease, opacity .15s ease, transform .1s ease;
+}
+.pbtn:hover { background: rgba(255, 255, 255, 0.16); opacity: 1; }
+.pbtn:active { transform: scale(0.92); }
+.pbtn.play { color: #fff; }
+.pbtn.on { color: #38bdf8; }
+
+.player-vol { display: flex; align-items: center; }
+.player-vol-range {
+    width: 0;
+    opacity: 0;
+    height: 4px;
+    accent-color: #38bdf8;
+    cursor: pointer;
+    transition: width .18s ease, opacity .18s ease;
+}
+.player-vol:hover .player-vol-range,
+.player-vol-range:focus { width: 78px; opacity: 1; margin: 0 6px 0 2px; }
+
+.player-time { font-size: 12px; font-variant-numeric: tabular-nums; margin-left: 6px; white-space: nowrap; }
+.player-time .dim { opacity: 0.6; }
+.player-spacer { flex: 1; }
+
+.player-dl {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    color: #fff;
+    opacity: 0.9;
+}
+.player-dl select {
+    appearance: none;
+    background: transparent;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    border-radius: 7px;
+    color: #fff;
+    font-size: 12px;
+    padding: 4px 8px;
+    cursor: pointer;
+    outline: none;
+}
+.player-dl select option { color: #111; }
+
+.player.mini .player-eq,
+.player.mini .player-title,
+.player.mini .player-vol,
+.player.mini .player-dl,
+.player.mini .player-time,
+.player.mini .player-scrim.bottom { display: none; }
+.player.mini .player-bottom { padding: 4px 8px 8px; }
+.player.mini .player-row { gap: 0; }
+.player.mini .player-bigplay { width: 54px; height: 54px; }
 
 </style>

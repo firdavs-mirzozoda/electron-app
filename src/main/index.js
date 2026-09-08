@@ -97,17 +97,19 @@ function createWindow() {
     ].join('|'),
     'i'
   )
-  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-    const kind = details.resourceType
-    const relevant =
-      (kind === 'media' || kind === 'xhr' || kind === 'other' || kind === 'mainFrame') &&
+  const isStreamMedia = (details) => {
+    const k = details.resourceType
+    return (
+      (k === 'media' || k === 'xhr' || k === 'other' || k === 'mainFrame') &&
       CORS_URL_RE.test(details.url)
+    )
+  }
 
-    if (!relevant) {
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    if (!isStreamMedia(details)) {
       callback({})
       return
     }
-
     const headers = details.responseHeaders || {}
     for (const key of Object.keys(headers)) {
       if (/^access-control-allow-/i.test(key)) delete headers[key]
@@ -116,6 +118,21 @@ function createWindow() {
     headers['Access-Control-Allow-Headers'] = ['*']
     headers['Access-Control-Allow-Methods'] = ['GET,HEAD,OPTIONS']
     callback({ responseHeaders: headers })
+  })
+
+  // <video crossorigin="anonymous"> (needed so the equalizer can read audio data)
+  // makes Chromium send an Origin header. Some CDNs — VK's okcdn.ru especially —
+  // reply 400 to any request carrying Origin. Strip it for stream requests; the
+  // response still gets a permissive ACAO injected above, so CORS stays satisfied.
+  session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
+    if (!isStreamMedia(details)) {
+      callback({})
+      return
+    }
+    const h = details.requestHeaders || {}
+    delete h.Origin
+    delete h.origin
+    callback({ requestHeaders: h })
   })
 
   ipcMain.on('window-minimize', () => {
@@ -183,7 +200,14 @@ function createWindow() {
   })
 })
 
- ipcMain.handle('yt-stream', async (_, url) => {
+ // YouTube: no reliable pre-merged format, so take the best separate video +
+ // audio (H.264 / AAC first) -> "-g" prints video on line 1, audio on line 2.
+ // Rutube / live: falls through to "b" -> one .m3u8 URL, played via hls.js.
+ // A site config may override this (e.g. VK wants plain muxed "b").
+ const DEFAULT_STREAM_FORMAT =
+   'bv*[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]/b[height<=1080]/bv*[height<=1080]+ba/b'
+
+ ipcMain.handle('yt-stream', async (_, url, format) => {
   return new Promise((resolve) => {
 
     execFile(
@@ -192,13 +216,8 @@ function createWindow() {
         '--user-agent', BROWSER_UA,
         '--no-playlist',
         '--no-warnings',
-        // YouTube: no reliable pre-merged format, so take the best separate
-        // video + audio (H.264 / AAC first for hardware decoding) -> "-g" prints
-        // the video URL on line 1 and the audio URL on line 2.
-        // Rutube / VK / live: HLS-only, so this falls through to "b", which
-        // prints one .m3u8 URL that the renderer plays via hls.js.
         '-f',
-        'bv*[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]/b[height<=1080]/bv*[height<=1080]+ba/b',
+        (typeof format === 'string' && format.trim()) || DEFAULT_STREAM_FORMAT,
         '-g',
         url
       ],
