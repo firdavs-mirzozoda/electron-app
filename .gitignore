@@ -1,0 +1,10 @@
+node_modules
+dist
+out
+.DS_Store
+.eslintcache
+*.log*
+
+# Bundled binaries — download separately, see README (too large for GitHub)
+resources/*.exe
+resources/yt-dlp_macos
