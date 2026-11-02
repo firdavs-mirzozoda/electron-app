@@ -1,0 +1,82 @@
+/* Pieces shared by several components. */
+
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+  background-color: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: #2e2e2e;
+  border-radius: 8px;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin {
+  animation: spin 1s linear infinite;
+}
+
+.icon-btn {
+  -webkit-app-region: no-drag;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 6px;
+  border-radius: 8px;
+  opacity: 0.8;
+  transition:
+    background 0.15s ease,
+    opacity 0.15s ease;
+}
+
+.icon-btn:hover {
+  background: rgba(128, 128, 128, 0.22);
+  opacity: 1;
+}
+
+.icon-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.btn {
+  -webkit-app-region: no-drag;
+  padding: 8px 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(128, 128, 128, 0.45);
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn:hover {
+  background: rgba(128, 128, 128, 0.16);
+}
+
+.btn.primary {
+  background: #2f7d32;
+  border-color: #2f7d32;
+  color: #fff;
+}
+
+.btn.primary:hover {
+  background: #276b2a;
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
