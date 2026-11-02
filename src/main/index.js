@@ -1,36 +1,28 @@
-import { app, shell, BrowserWindow, ipcMain, session } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, session, nativeImage } from 'electron'
+import { execFile, spawn } from 'child_process'
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
 
-const isDev = is.dev
-
-// The player uses a separate <audio> element for videos whose stream is split
-// into video-only + audio-only tracks; it must be able to start without a fresh
-// user gesture (getStream is async, so the click gesture is already spent).
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
 
-const getBinPath = () => {
-  if (is.dev) {
-    return join(__dirname, '../../resources')
-  }
-
-  
-  return join(process.resourcesPath, 'app.asar.unpacked', 'resources')
+// yt-dlp and ffmpeg ship in resources/ (see README), unpacked from the asar in builds.
+const binPath = is.dev
+  ? join(__dirname, '../../resources')
+  : join(process.resourcesPath, 'app.asar.unpacked', 'resources')
+const BIN_NAMES = {
+  win32: { ytDlp: 'yt-dlp.exe', ffmpeg: 'ffmpeg.exe' },
+  darwin: { ytDlp: 'yt-dlp_macos', ffmpeg: 'ffmpeg' }
 }
+const binNames = BIN_NAMES[process.platform] || { ytDlp: 'yt-dlp', ffmpeg: 'ffmpeg' }
+const ytDlpPath = join(binPath, binNames.ytDlp)
+const ffmpegPath = join(binPath, binNames.ffmpeg)
 
+// Song recognition key from https://audd.io, set in .env (see .env.example).
+const AUDD_API_TOKEN = import.meta.env.MAIN_VITE_AUDD_TOKEN || ''
 
-const binPath = getBinPath()
-
-const ytDlpPath = join(binPath, 'yt-dlp.exe')
-const ffmpegPath = join(binPath, 'ffmpeg.exe')
-
-// Some Google video CDNs reply with HTTP 500 for User-Agent strings they don't
-// recognise (anything containing an "Electron/" token, a stale Chrome version,
-// or a malformed string). The streaming URLs yt-dlp extracts are also bound to
-// the UA used at extraction time, so the renderer's <video> element and yt-dlp
-// MUST send the exact same UA. We derive a plain Chrome UA from Electron's real
-// one (keeping the real Chromium version) and use it everywhere.
+// Sites and yt-dlp get the same UA as Chrome, without the Electron/app tokens
+// that make some sites serve a degraded page.
 let BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36'
 
@@ -42,9 +34,232 @@ function toPlainChromeUA(ua) {
     .trim()
 }
 
-const { execFile, spawn } = require('child_process')
+const DEFAULT_STREAM_FORMAT =
+  'bv*[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]/b[height<=1080]/bv*[height<=1080]+ba/b'
+
+function pickFormat(format) {
+  return (typeof format === 'string' && format.trim()) || DEFAULT_STREAM_FORMAT
+}
+
+// Common yt-dlp arguments. The URL goes after `--` so a value that starts
+// with "-" can never be read as an option.
+function ytDlpArgs(url, ...options) {
+  return ['--user-agent', BROWSER_UA, '--no-playlist', '--no-warnings', ...options, '--', url]
+}
+
+function liveNotStarted(errorMsg) {
+  if (!/live event will begin|premieres in|live event/i.test(errorMsg)) return null
+  return {
+    success: false,
+    error: 'Трансляция ещё не началась',
+    isLiveScheduled: true,
+    message: errorMsg.match(/will begin in (.*)/)?.[1] || 'Скоро начнётся'
+  }
+}
+
+// Everything the player needs from one yt-dlp run:
+//   master — the site's HLS master playlist with every quality in it. hls.js
+//            plays it and switches quality on the fly (next segment, no stop),
+//            like YouTube's own player.
+//   video/audio — the usual stream URLs, used when a site has no HLS master.
+//   ladder — progressive qualities for that fallback ({ height, url, hasAudio }).
+function playInfo(info) {
+  const formats = Array.isArray(info.formats) ? info.formats : []
+  const hasVideo = (f) => f.vcodec && f.vcodec !== 'none'
+  const hasAudio = (f) => !!f.acodec && f.acodec !== 'none'
+
+  // HLS masters: pick the one reaching the highest resolution; on a tie
+  // prefer a master whose variants carry audio themselves.
+  const masters = new Map()
+  for (const f of formats) {
+    if (!/m3u8/.test(f.protocol || '') || !f.manifest_url || f.vcodec === 'none') continue
+    const m = masters.get(f.manifest_url) || { url: f.manifest_url, height: 0, audio: false }
+    m.height = Math.max(m.height, f.height || 0)
+    m.audio = m.audio || hasAudio(f)
+    masters.set(f.manifest_url, m)
+  }
+  const master =
+    [...masters.values()].sort((a, b) => b.height - a.height || b.audio - a.audio)[0] || null
+
+  // progressive fallback ladder: best plain-https video per height, H.264 first
+  const byHeight = new Map()
+  for (const f of formats) {
+    if (!/^https?$/.test(f.protocol || '') || !f.url || !f.height || f.vcodec === 'none') continue
+    const prev = byHeight.get(f.height)
+    const avc = /^avc1/.test(f.vcodec || '') ? 1 : 0
+    const score = avc * 1e9 + (f.tbr || 0)
+    if (!prev || score > prev.score) {
+      byHeight.set(f.height, { height: f.height, url: f.url, hasAudio: hasAudio(f), score })
+    }
+  }
+  const ladder = [...byHeight.values()]
+    .sort((a, b) => b.height - a.height)
+    .map(({ height, url, hasAudio }) => ({ height, url, hasAudio }))
+  const audioOnly = formats
+    .filter((f) => /^https?$/.test(f.protocol || '') && f.url && f.vcodec === 'none' && hasAudio(f))
+    .sort(
+      (a, b) => /^mp4a/.test(b.acodec) - /^mp4a/.test(a.acodec) || (b.abr || 0) - (a.abr || 0)
+    )[0]
+
+  const requested = info.requested_formats || [info]
+  const v = requested.find(hasVideo) || requested[0]
+  const a = requested.find((f) => f !== v && hasAudio(f))
+
+  return {
+    success: true,
+    master: master ? master.url : null,
+    video: v?.url || '',
+    audio: a?.url || '',
+    ladder,
+    ladderAudio: audioOnly?.url || '',
+    title: info.title || '',
+    userAgent: BROWSER_UA
+  }
+}
+
+function registerIpc() {
+  const windowOf = (event) => BrowserWindow.fromWebContents(event.sender)
+
+  ipcMain.on('window-minimize', (event) => windowOf(event)?.minimize())
+  ipcMain.on('window-maximize', (event) => {
+    const win = windowOf(event)
+    if (!win) return
+    if (win.isMaximized()) win.unmaximize()
+    else win.maximize()
+  })
+  ipcMain.on('window-close', (event) => windowOf(event)?.close())
+  ipcMain.handle('window-is-maximized', (event) => !!windowOf(event)?.isMaximized())
+
+  ipcMain.on('set-app-icon', (event, pngDataUrl) => {
+    if (process.platform === 'darwin' || typeof pngDataUrl !== 'string') return
+    try {
+      const img = nativeImage.createFromDataURL(pngDataUrl)
+      if (!img.isEmpty()) windowOf(event)?.setIcon(img)
+    } catch (e) {
+      console.warn('set-app-icon failed:', e)
+    }
+  })
+
+  // Site search APIs reject a cross-site fetch from the page, so it runs here.
+  ipcMain.handle('api-search', async (_, apiUrl) => {
+    let origin = ''
+    try {
+      origin = new URL(apiUrl).origin
+    } catch {
+      // not a valid URL: fetch below reports it
+    }
+    const res = await fetch(apiUrl, {
+      signal: AbortSignal.timeout(15000),
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Accept: 'application/json, text/plain, */*',
+        'Accept-Language': 'ru,en;q=0.9',
+        ...(origin ? { Referer: origin + '/' } : {})
+      }
+    })
+    if (!res.ok) throw new Error('HTTP ' + res.status + ' от ' + origin)
+    return await res.json()
+  })
+
+  ipcMain.handle('shazam-recognize', async (_, arrayBuffer, mimeType) => {
+    if (!AUDD_API_TOKEN) throw new Error('Не задан ключ AudD (MAIN_VITE_AUDD_TOKEN в .env)')
+    if (!arrayBuffer || !arrayBuffer.byteLength) throw new Error('Пустая запись')
+    const blob = new Blob([Buffer.from(arrayBuffer)], { type: mimeType || 'audio/webm' })
+    const form = new FormData()
+    form.append('api_token', AUDD_API_TOKEN)
+    form.append('file', blob, 'clip.webm')
+    form.append('return', 'spotify,apple_music')
+
+    const res = await fetch('https://api.audd.io/', {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(20000)
+    })
+    if (!res.ok) throw new Error('AudD HTTP ' + res.status)
+    const json = await res.json()
+    if (json.status !== 'success') {
+      const code = json.error?.error_code
+      throw new Error(
+        '[' + (code || '?') + '] ' + (json.error?.error_message || 'Ошибка распознавания')
+      )
+    }
+    return json.result || null
+  })
+
+  ipcMain.handle('yt-play', (_, url, format) => {
+    return new Promise((resolve) => {
+      execFile(
+        ytDlpPath,
+        ytDlpArgs(url, '-f', pickFormat(format), '-J'),
+        { maxBuffer: 1024 * 1024 * 64 },
+        (err, stdout, stderr) => {
+          const errorMsg = (stderr && String(stderr).trim()) || (err && err.message) || ''
+          let info = null
+          try {
+            info = JSON.parse(stdout)
+          } catch {
+            // no JSON: yt-dlp failed, errorMsg says why
+          }
+          if (info) {
+            resolve(playInfo(info))
+            return
+          }
+          resolve(
+            liveNotStarted(errorMsg) || {
+              success: false,
+              error: 'Не удалось получить видео',
+              detailing: errorMsg
+            }
+          )
+        }
+      )
+    })
+  })
+
+  ipcMain.handle('download', (event, url, quality) => {
+    if (!/^\d{3,4}$/.test(String(quality))) throw new Error('Неверное качество: ' + quality)
+    const output = join(app.getPath('downloads'), `%(title)s [${quality}p].%(ext)s`)
+    const h = quality
+    const format = `bv*[vcodec^=avc1][height<=${h}]+ba[acodec^=mp4a]/b[height<=${h}]/bv*[height<=${h}]+ba/b`
+
+    return new Promise((resolve, reject) => {
+      const download = spawn(
+        ytDlpPath,
+        ytDlpArgs(
+          url,
+          '--ffmpeg-location',
+          ffmpegPath,
+          '-f',
+          format,
+          '--merge-output-format',
+          'mp4',
+          '--newline',
+          '-o',
+          output
+        )
+      )
+
+      download.stdout.on('data', (data) => {
+        const match = data.toString().match(/(\d+\.?\d*)%/)
+        if (match) event.sender.send('download-progress', Number(match[1]))
+      })
+
+      // keep the end of stderr to explain a failure
+      let stderr = ''
+      download.stderr.on('data', (data) => {
+        stderr = (stderr + data.toString()).slice(-2000)
+      })
+
+      download.on('error', reject)
+      download.on('close', (code) => {
+        if (code === 0) resolve({ success: true, message: 'Видео скачано' })
+        else reject(new Error(stderr.trim().split('\n').pop() || 'yt-dlp exited with ' + code))
+      })
+    })
+  })
+}
+
 function createWindow() {
-  // Create the browser window.
   const mainWindow = new BrowserWindow({
     width: 1024,
     height: 700,
@@ -52,35 +267,28 @@ function createWindow() {
     frame: false,
     autoHideMenuBar: false,
     resizable: true,
-    titleBarStyle: "hidden",
-    titleBarOverlay: {
-      color: "#202020",
-      symbolColor: "#ffffff",
-      height: 32,
-    },
     ...(process.platform === 'linux' ? { icon } : {}),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
-      webviewTag: true,
-    
+      webviewTag: true
     }
   })
 
-  // Force a plain Chrome UA (no "Electron/" token) for every request the app and
-  // its <webview> make, and reuse the exact same string for yt-dlp below.
   BROWSER_UA = toPlainChromeUA(mainWindow.webContents.getUserAgent())
   mainWindow.webContents.setUserAgent(BROWSER_UA)
   session.defaultSession.setUserAgent(BROWSER_UA)
 
-  // Non-YouTube sources (Rutube, VK, live streams, ...) are HLS-only, so the
-  // renderer plays them through hls.js, which fetches the manifest and segments
-  // with XHR from the app origin. Video CDNs and some search APIs send no CORS
-  // headers, which would block those reads. Add permissive CORS headers to
-  // streaming/search responses (matched by URL, so the <webview> pages that load
-  // normal HTML/JS are untouched).
+  // microphone (song recognition) for the app page only, never for the scraped sites
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+    callback(permission === 'media' && webContents.id === mainWindow.webContents.id)
+  })
+
+  // Stream hosts don't send CORS headers, but the <video>/<audio> elements use
+  // crossorigin="anonymous" so the equalizer can read their audio. Add the
+  // headers to media responses and drop the Origin the hosts would reject.
   const CORS_URL_RE = new RegExp(
     [
       '\\.(m3u8|ts|mp4|m4s|mpd|webm|aac|m4a)(\\?|#|$)',
@@ -120,10 +328,6 @@ function createWindow() {
     callback({ responseHeaders: headers })
   })
 
-  // <video crossorigin="anonymous"> (needed so the equalizer can read audio data)
-  // makes Chromium send an Origin header. Some CDNs — VK's okcdn.ru especially —
-  // reply 400 to any request carrying Origin. Strip it for stream requests; the
-  // response still gets a permissive ACAO injected above, so CORS stays satisfied.
   session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
     if (!isStreamMedia(details)) {
       callback({})
@@ -135,213 +339,8 @@ function createWindow() {
     callback({ requestHeaders: h })
   })
 
-  ipcMain.on('window-minimize', () => {
-    BrowserWindow.getFocusedWindow()?.minimize();
-  })
-
-  ipcMain.on('window-maximize', () => {
-    const win = BrowserWindow.getFocusedWindow()
-    
-    if (win.isMaximizable()) {
-      win.unmaximize()
-    } else {
-      win.maximize()
-    }
-  })
-
-  ipcMain.on('window-close', () => {
-    BrowserWindow.getFocusedWindow()?.close()
-  })
-
-  // Site search APIs (e.g. Rutube) reject cross-site browser fetches (they see
-  // Origin / Sec-Fetch-Site: cross-site and return 403). Doing the request from
-  // the main process sends none of those headers, so it succeeds.
-  ipcMain.handle('api-search', async (_, apiUrl) => {
-    let origin = ''
-    try { origin = new URL(apiUrl).origin } catch (e) { /* noop */ }
-    const res = await fetch(apiUrl, {
-      signal: AbortSignal.timeout(15000),
-      headers: {
-        'User-Agent': BROWSER_UA,
-        Accept: 'application/json, text/plain, */*',
-        'Accept-Language': 'ru,en;q=0.9',
-        ...(origin ? { Referer: origin + '/' } : {})
-      }
-    })
-    if (!res.ok) throw new Error('HTTP ' + res.status + ' от ' + origin)
-    return await res.json()
-  })
-
-
-  ipcMain.handle('yt-info', async (_, url) => {
-  return new Promise((resolve, reject) => {
-
-    execFile(
-      ytDlpPath,
-      ['--user-agent', BROWSER_UA, '--no-playlist', '--no-warnings', '-J', url],
-      { maxBuffer: 1024 * 1024 * 64 },
-      (err, stdout) => {
-
-        if (err) {
-          reject(err)
-          return
-        }
-
-        try {
-          const data = JSON.parse(stdout)
-          resolve(data)
-        } catch (e) {
-          reject(e)
-        }
-
-      }
-    )
-
-  })
-})
-
- // YouTube: no reliable pre-merged format, so take the best separate video +
- // audio (H.264 / AAC first) -> "-g" prints video on line 1, audio on line 2.
- // Rutube / live: falls through to "b" -> one .m3u8 URL, played via hls.js.
- // A site config may override this (e.g. VK wants plain muxed "b").
- const DEFAULT_STREAM_FORMAT =
-   'bv*[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]/b[height<=1080]/bv*[height<=1080]+ba/b'
-
- ipcMain.handle('yt-stream', async (_, url, format) => {
-  return new Promise((resolve) => {
-
-    execFile(
-      ytDlpPath,
-      [
-        '--user-agent', BROWSER_UA,
-        '--no-playlist',
-        '--no-warnings',
-        '-f',
-        (typeof format === 'string' && format.trim()) || DEFAULT_STREAM_FORMAT,
-        '-g',
-        url
-      ],
-      { maxBuffer: 1024 * 1024 * 20 },
-      (err, stdout, stderr) => {
-
-        const errorMsg =
-          (stderr && String(stderr).trim()) || (err && err.message) || ''
-
-        const lines = String(stdout || '')
-          .trim()
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter(Boolean)
-
-        if (!lines.length) {
-          if (/live event will begin|premieres in|live event/i.test(errorMsg)) {
-            return resolve({
-              success: false,
-              error: 'Трансляция ещё не началась',
-              isLiveScheduled: true,
-              message: errorMsg.match(/will begin in (.*)/)?.[1] || 'Скоро начнётся'
-            })
-          }
-          return resolve({
-            success: false,
-            error: 'Не удалось получить видео',
-            detailing: errorMsg
-          })
-        }
-
-        resolve({
-          success: true,
-          video: lines[0],
-          audio: lines[1] || '',
-          userAgent: BROWSER_UA
-        })
-
-      }
-    )
-
-  })
-})
-
-ipcMain.handle('download', async (event, url, quality) => {
-
-  return new Promise((resolve, reject) => {
-
-    const output = join(
-      app.getPath('downloads'),
-      `%(title)s${quality}.%(ext)s`
-    )
-
-    const args = [
-      '--user-agent',
-      BROWSER_UA,
-      '--no-playlist',
-      '--ffmpeg-location',
-      ffmpegPath,
-      '-f',
-      // Progressive/DASH mp4 first (YouTube), then any best <= quality, then a
-      // muxed HLS rendition (Rutube / VK) which ffmpeg remuxes to mp4.
-      `bv*[vcodec^=avc1][height<=${quality}]+ba[acodec^=mp4a]/b[height<=${quality}]/bv*[height<=${quality}]+ba/b`,
-      '--merge-output-format',
-      'mp4',
-      '--newline',
-      '-o',
-      output,
-      url
-    ]
-
-
-    const download = spawn(
-      ytDlpPath,
-      args
-    )
-
-
-    download.stdout.on('data', (data) => {
-
-      const text = data.toString()
-      const match = text.match(/(\d+\.?\d*)%/)
-
-
-      if(match){
-        const percent = Number(match[1])
-        event.sender.send(
-          'download-progress',
-          percent
-        )
-
-      }
-    })
-
-    download.stderr.on('data', (data) => {
-        data.toString()
-    })
-
-
-    download.on('close', (code) => {
-
-      if(code === 0){
-
-        resolve({
-          success: true,
-          message: 'Видео скачано'
-        })
-
-      } else {
-
-        reject(
-          new Error('Download failed')
-        )
-
-      }
-
-    })
-
-
-  })
-
-})
-
-
+  mainWindow.on('maximize', () => mainWindow.webContents.send('window-maximized-change', true))
+  mainWindow.on('unmaximize', () => mainWindow.webContents.send('window-maximized-change', false))
 
   mainWindow.on('ready-to-show', () => {
     mainWindow.show()
@@ -352,8 +351,6 @@ ipcMain.handle('download', async (event, url, quality) => {
     return { action: 'deny' }
   })
 
-  // HMR for renderer base on electron-vite cli.
-  // Load the remote URL for development or the local html file for production.
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
     mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
   } else {
@@ -361,40 +358,23 @@ ipcMain.handle('download', async (event, url, quality) => {
   }
 }
 
-// This method will be called when Electron has finished
-// initialization and is ready to create browser windows.
-// Some APIs can only be used after this event occurs.
 app.whenReady().then(() => {
-  // Set app user model id for windows
   electronApp.setAppUserModelId('com.electron')
 
-  // Default open or close DevTools by F12 in development
-  // and ignore CommandOrControl + R in production.
-  // see https://github.com/alex8088/electron-toolkit/tree/master/packages/utils
   app.on('browser-window-created', (_, window) => {
     optimizer.watchWindowShortcuts(window)
   })
 
-  // IPC test
-  ipcMain.on('ping', () => console.log('pong'))
-
+  registerIpc()
   createWindow()
 
   app.on('activate', function () {
-    // On macOS it's common to re-create a window in the app when the
-    // dock icon is clicked and there are no other windows open.
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
 })
 
-// Quit when all windows are closed, except on macOS. There, it's common
-// for applications and their menu bar to stay active until the user quits
-// explicitly with Cmd + Q.
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
     app.quit()
   }
 })
-
-// In this file you can include the rest of your app's specific main process
-// code. You can also put them in separate files and require them here.

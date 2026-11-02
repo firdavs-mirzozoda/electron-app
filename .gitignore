@@ -8,3 +8,11 @@ out
 # Bundled binaries — download separately, see README (too large for GitHub)
 resources/*.exe
 resources/yt-dlp_macos
+
+.claude/settings.local.json
+
+# Local secrets (see .env.example)
+.env
+
+# The mobile app is kept local only
+mobile/

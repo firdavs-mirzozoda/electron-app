@@ -32,7 +32,6 @@ code {
   margin-bottom: 80px;
 }
 
-
 .view {
   width: 100vw;
   background: white;
@@ -85,7 +84,8 @@ code {
   color: gray;
 }
 
-.search > .user, .search > .toggle {
+.search > .user,
+.search > .toggle {
   display: flex;
   align-items: center;
   justify-content: center;
