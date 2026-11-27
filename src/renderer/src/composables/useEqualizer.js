@@ -44,6 +44,8 @@ export function useEqualizer(canvasRef, isPlaying) {
   const enabled = ref(loadString('eq-off') !== '1')
   let raf = 0
   let peaks = null
+  let accent = ''
+  let frame = 0
 
   function draw() {
     const c = canvasRef.value
@@ -60,6 +62,13 @@ export function useEqualizer(canvasRef, isPlaying) {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, w, h)
     if (!enabled.value) return
+
+    // the bars follow the theme's accent colour (re-read now and then, not every frame)
+    if (!accent || frame++ % 90 === 0) {
+      accent =
+        getComputedStyle(document.documentElement).getPropertyValue('--accent-rgb').trim() ||
+        '91,141,239'
+    }
 
     const BARS = Math.max(28, Math.min(72, Math.floor(w / 12)))
     if (!peaks || peaks.length !== BARS) peaks = new Float32Array(BARS)
@@ -92,9 +101,9 @@ export function useEqualizer(canvasRef, isPlaying) {
       peaks[i] = v > peaks[i] ? v : peaks[i] * 0.92 + v * 0.08
       const bh = Math.max(2, peaks[i] * h)
       const grad = ctx.createLinearGradient(0, h, 0, h - bh)
-      grad.addColorStop(0, 'rgba(56,189,248,0.10)')
-      grad.addColorStop(0.55, 'rgba(56,189,248,0.55)')
-      grad.addColorStop(1, 'rgba(129,236,255,0.95)')
+      grad.addColorStop(0, `rgba(${accent},0.1)`)
+      grad.addColorStop(0.55, `rgba(${accent},0.55)`)
+      grad.addColorStop(1, `rgba(${accent},0.95)`)
       ctx.fillStyle = grad
       const bw = gap * 0.62
       ctx.fillRect(i * gap + (gap - bw) / 2, h - bh, bw, bh)

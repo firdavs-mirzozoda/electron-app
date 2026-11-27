@@ -5,7 +5,11 @@ import { electronAPI } from '@electron-toolkit/preload'
 const api = {
   play: (url, format) => ipcRenderer.invoke('yt-play', url, format),
   apiSearch: (url) => ipcRenderer.invoke('api-search', url),
-  shazam: (arrayBuffer, mimeType) => ipcRenderer.invoke('shazam-recognize', arrayBuffer, mimeType),
+  shazam: (signature) => ipcRenderer.invoke('shazam-recognize', signature),
+  tvChannels: () => ipcRenderer.invoke('tv-channels'),
+  tvPlaylist: (url) => ipcRenderer.invoke('tv-playlist', url),
+  onTvUpdated: (callback) => ipcRenderer.on('tv-updated', () => callback()),
+  tvSession: (headers) => ipcRenderer.invoke('tv-session', headers),
   download: (url, quality) => ipcRenderer.invoke('download', url, quality),
   onDownloadProgress: (callback) =>
     ipcRenderer.on('download-progress', (_e, percent) => callback(percent)),

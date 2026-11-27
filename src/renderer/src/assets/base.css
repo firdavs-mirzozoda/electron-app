@@ -1,34 +1,76 @@
+/* Design tokens. The theme is set on <html data-theme="dark|light"> (see View.vue),
+   so everything outside the main view (player, dialogs, toasts) follows it too. */
+
 :root {
-  --ev-c-white: #ffffff;
-  --ev-c-white-soft: #f8f8f8;
-  --ev-c-white-mute: #f2f2f2;
+  --font-sans: 'Inter Variable', Inter, 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, 'Cascadia Mono', Consolas, monospace;
 
-  --ev-c-black: #1b1b1f;
-  --ev-c-black-soft: #222222;
-  --ev-c-black-mute: #282828;
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-xl: 22px;
 
-  --ev-c-gray-1: #515c67;
-  --ev-c-gray-2: #414853;
-  --ev-c-gray-3: #32363f;
-
-  --ev-c-text-1: rgba(255, 255, 245, 0.86);
-  --ev-c-text-2: rgba(235, 235, 245, 0.6);
-  --ev-c-text-3: rgba(235, 235, 245, 0.38);
-
-  --ev-button-alt-border: transparent;
-  --ev-button-alt-text: var(--ev-c-text-1);
-  --ev-button-alt-bg: var(--ev-c-gray-3);
-  --ev-button-alt-hover-border: transparent;
-  --ev-button-alt-hover-text: var(--ev-c-text-1);
-  --ev-button-alt-hover-bg: var(--ev-c-gray-2);
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --header-h: 64px;
 }
 
-:root {
-  --color-background: var(--ev-c-black);
-  --color-background-soft: var(--ev-c-black-soft);
-  --color-background-mute: var(--ev-c-black-mute);
+:root,
+:root[data-theme='dark'] {
+  color-scheme: dark;
 
-  --color-text: var(--ev-c-text-1);
+  --bg: #0b0c10;
+  --bg-glass: rgba(11, 12, 16, 0.78);
+  --surface: #14161c;
+  --surface-2: #1b1e26;
+  --surface-3: #252934;
+  --border: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.15);
+
+  --text: #eceef3;
+  --text-2: #a4aab8;
+  --text-3: #6d7485;
+
+  --accent: #5b8def;
+  --accent-rgb: 91, 141, 239;
+  --accent-soft: rgba(91, 141, 239, 0.14);
+  --accent-text: #8fb0ff;
+  --on-accent: #ffffff;
+
+  --danger: #f0566b;
+  --success: #3fcf8e;
+
+  --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 10px 28px rgba(0, 0, 0, 0.35);
+  --shadow-pop: 0 24px 70px rgba(0, 0, 0, 0.6);
+  --scrollbar: #2b2f3a;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  --bg: #f3f4f7;
+  --bg-glass: rgba(243, 244, 247, 0.8);
+  --surface: #ffffff;
+  --surface-2: #eceef2;
+  --surface-3: #dfe2e8;
+  --border: rgba(15, 20, 35, 0.09);
+  --border-strong: rgba(15, 20, 35, 0.2);
+
+  --text: #12141a;
+  --text-2: #4f5666;
+  --text-3: #858c9b;
+
+  --accent: #2f6bed;
+  --accent-rgb: 47, 107, 237;
+  --accent-soft: rgba(47, 107, 237, 0.1);
+  --accent-text: #2455c4;
+  --on-accent: #ffffff;
+
+  --danger: #d6334a;
+  --success: #17a566;
+
+  --shadow-card: 0 1px 2px rgba(20, 25, 40, 0.06), 0 8px 24px rgba(20, 25, 40, 0.07);
+  --shadow-pop: 0 24px 70px rgba(20, 25, 40, 0.25);
+  --scrollbar: #c9cdd6;
 }
 
 *,
@@ -45,23 +87,15 @@ ul {
 
 body {
   min-height: 100vh;
-  color: var(--color-text);
-  background: var(--color-background);
-  line-height: 1.6;
-  font-family:
-    Inter,
-    -apple-system,
-    BlinkMacSystemFont,
-    'Segoe UI',
-    Roboto,
-    Oxygen,
-    Ubuntu,
-    Cantarell,
-    'Fira Sans',
-    'Droid Sans',
-    'Helvetica Neue',
-    sans-serif;
-  /* text-rendering: optimizeLegibility; */
-  /* -webkit-font-smoothing: antialiased; */
-  /* -moz-osx-font-smoothing: grayscale; */
+  color: var(--text);
+  background: var(--bg);
+  line-height: 1.5;
+  font-family: var(--font-sans);
+  font-feature-settings: 'cv11', 'ss01';
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: rgba(var(--accent-rgb), 0.35);
 }

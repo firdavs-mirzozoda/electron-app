@@ -1,8 +1,10 @@
-import { app, shell, BrowserWindow, ipcMain, session, nativeImage } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, session, nativeImage, desktopCapturer } from 'electron'
 import { execFile, spawn } from 'child_process'
+import { randomUUID } from 'crypto'
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
+import { loadChannels, loadPlaylist } from './tv'
 
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
 
@@ -15,11 +17,9 @@ const BIN_NAMES = {
   darwin: { ytDlp: 'yt-dlp_macos', ffmpeg: 'ffmpeg' }
 }
 const binNames = BIN_NAMES[process.platform] || { ytDlp: 'yt-dlp', ffmpeg: 'ffmpeg' }
+let tvSession = null // { referrer, userAgent } of the TV channel that is playing
 const ytDlpPath = join(binPath, binNames.ytDlp)
 const ffmpegPath = join(binPath, binNames.ffmpeg)
-
-// Song recognition key from https://audd.io, set in .env (see .env.example).
-const AUDD_API_TOKEN = import.meta.env.MAIN_VITE_AUDD_TOKEN || ''
 
 // Sites and yt-dlp get the same UA as Chrome, without the Electron/app tokens
 // that make some sites serve a degraded page.
@@ -161,29 +161,59 @@ function registerIpc() {
     return await res.json()
   })
 
-  ipcMain.handle('shazam-recognize', async (_, arrayBuffer, mimeType) => {
-    if (!AUDD_API_TOKEN) throw new Error('Не задан ключ AudD (MAIN_VITE_AUDD_TOKEN в .env)')
-    if (!arrayBuffer || !arrayBuffer.byteLength) throw new Error('Пустая запись')
-    const blob = new Blob([Buffer.from(arrayBuffer)], { type: mimeType || 'audio/webm' })
-    const form = new FormData()
-    form.append('api_token', AUDD_API_TOKEN)
-    form.append('file', blob, 'clip.webm')
-    form.append('return', 'spotify,apple_music')
-
-    const res = await fetch('https://api.audd.io/', {
-      method: 'POST',
-      body: form,
-      signal: AbortSignal.timeout(20000)
-    })
-    if (!res.ok) throw new Error('AudD HTTP ' + res.status)
+  // Song recognition through Shazam's own key-less endpoint. The page computes the
+  // audio fingerprint (lib/shazamSignature.js); only that goes over the network.
+  ipcMain.handle('shazam-recognize', async (_, signature) => {
+    if (!signature || typeof signature.uri !== 'string') throw new Error('Пустая запись')
+    const res = await fetch(
+      `https://amp.shazam.com/discovery/v5/ru/RU/iphone/-/tag/${randomUUID().toUpperCase()}/${randomUUID().toUpperCase()}` +
+        '?sync=true&webv3=true&sampling=true&connected=&shazamapiversion=v3&sharehub=true' +
+        '&hubv5minorversion=v5.1&hidelb=true&video=v3',
+      {
+        method: 'POST',
+        signal: AbortSignal.timeout(20000),
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: '*/*',
+          'X-Shazam-Platform': 'IPHONE',
+          'X-Shazam-AppVersion': '14.1.0',
+          'Accept-Language': 'ru',
+          'User-Agent': 'Shazam/3685 CFNetwork/1197 Darwin/20.0.0'
+        },
+        body: JSON.stringify({
+          timezone: 'Europe/Moscow',
+          signature: { uri: signature.uri, samplems: signature.samplems },
+          timestamp: Date.now(),
+          context: {},
+          geolocation: {}
+        })
+      }
+    )
+    if (!res.ok) throw new Error('Shazam HTTP ' + res.status)
     const json = await res.json()
-    if (json.status !== 'success') {
-      const code = json.error?.error_code
-      throw new Error(
-        '[' + (code || '?') + '] ' + (json.error?.error_message || 'Ошибка распознавания')
-      )
+    const track = json.track
+    if (!track || !json.matches?.length) return null
+    return {
+      title: track.title || '',
+      artist: track.subtitle || '',
+      cover: track.images?.coverart || ''
     }
-    return json.result || null
+  })
+
+  ipcMain.handle('tv-channels', (event) =>
+    loadChannels(() => {
+      if (!event.sender.isDestroyed()) event.sender.send('tv-updated')
+    })
+  )
+
+  // Headers a TV channel wants (Referer / User-Agent). Applied to the page's own
+  // stream requests while that channel plays; null clears them.
+  ipcMain.handle('tv-playlist', (_, url) => loadPlaylist(url))
+
+  ipcMain.handle('tv-session', (_, headers) => {
+    tvSession = headers
+      ? { referrer: headers.referrer || '', userAgent: headers.userAgent || '' }
+      : null
   })
 
   ipcMain.handle('yt-play', (_, url, format) => {
@@ -283,8 +313,27 @@ function createWindow() {
 
   // microphone (song recognition) for the app page only, never for the scraped sites
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
-    callback(permission === 'media' && webContents.id === mainWindow.webContents.id)
+    const ours = webContents.id === mainWindow.webContents.id
+    callback(ours && (permission === 'media' || permission === 'display-capture'))
   })
+
+  // Song recognition listens to what the computer is playing (Windows loopback),
+  // so it works with headphones too. getDisplayMedia insists on a video source;
+  // the page drops that track at once. Without loopback support (macOS/Linux)
+  // the request fails and the page falls back to the microphone.
+  session.defaultSession.setDisplayMediaRequestHandler(
+    async (request, callback) => {
+      try {
+        if (request.frame?.processId !== mainWindow.webContents.mainFrame.processId)
+          throw new Error()
+        const [screen] = await desktopCapturer.getSources({ types: ['screen'] })
+        callback({ video: screen, audio: 'loopback' })
+      } catch {
+        callback({})
+      }
+    },
+    { useSystemPicker: false }
+  )
 
   // Stream hosts don't send CORS headers, but the <video>/<audio> elements use
   // crossorigin="anonymous" so the equalizer can read their audio. Add the
@@ -305,11 +354,18 @@ function createWindow() {
     ].join('|'),
     'i'
   )
+  // TV streams have no common URL shape, so while a channel plays every media/XHR
+  // request of the app page (not of the scraping webview) is treated as stream media.
+  const isTvRequest = (details) =>
+    !!tvSession &&
+    details.webContentsId === mainWindow.webContents.id &&
+    (details.resourceType === 'media' || details.resourceType === 'xhr')
   const isStreamMedia = (details) => {
     const k = details.resourceType
     return (
-      (k === 'media' || k === 'xhr' || k === 'other' || k === 'mainFrame') &&
-      CORS_URL_RE.test(details.url)
+      isTvRequest(details) ||
+      ((k === 'media' || k === 'xhr' || k === 'other' || k === 'mainFrame') &&
+        CORS_URL_RE.test(details.url))
     )
   }
 
@@ -336,6 +392,17 @@ function createWindow() {
     const h = details.requestHeaders || {}
     delete h.Origin
     delete h.origin
+    if (isTvRequest(details)) {
+      if (tvSession.userAgent) h['User-Agent'] = tvSession.userAgent
+      if (tvSession.referrer) {
+        h.Referer = tvSession.referrer
+        try {
+          h.Origin = new URL(tvSession.referrer).origin
+        } catch {
+          // not a URL: the Referer alone has to do
+        }
+      }
+    }
     callback({ requestHeaders: h })
   })
 

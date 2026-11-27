@@ -1,14 +1,27 @@
 /* Pieces shared by several components. */
 
 *::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 12px;
+  height: 12px;
   background-color: transparent;
 }
 
 *::-webkit-scrollbar-thumb {
-  background: #2e2e2e;
+  background: var(--scrollbar);
+  border: 3px solid transparent;
   border-radius: 8px;
+  background-clip: padding-box;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--text-3);
+  background-clip: padding-box;
+  border: 3px solid transparent;
+}
+
+:focus-visible {
+  outline: 2px solid rgba(var(--accent-rgb), 0.75);
+  outline-offset: 2px;
 }
 
 @keyframes spin {
@@ -26,57 +39,87 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  width: 36px;
+  height: 36px;
   border: none;
   background: transparent;
-  color: inherit;
+  color: var(--text-2);
   cursor: pointer;
-  padding: 6px;
-  border-radius: 8px;
-  opacity: 0.8;
+  border-radius: var(--r-sm);
   transition:
     background 0.15s ease,
-    opacity 0.15s ease;
+    color 0.15s ease,
+    transform 0.1s ease;
 }
 
 .icon-btn:hover {
-  background: rgba(128, 128, 128, 0.22);
-  opacity: 1;
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.icon-btn:active {
+  transform: scale(0.93);
 }
 
 .icon-btn:disabled {
-  opacity: 0.3;
+  opacity: 0.35;
   cursor: default;
+  pointer-events: none;
 }
 
 .btn {
   -webkit-app-region: no-drag;
-  padding: 8px 14px;
-  border-radius: 8px;
-  border: 1px solid rgba(128, 128, 128, 0.45);
-  background: transparent;
-  color: inherit;
-  font-size: 13px;
-  cursor: pointer;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+  height: 36px;
+  padding: 0 16px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font: 500 13px/1 var(--font-sans);
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease,
+    transform 0.1s ease;
 }
 
 .btn:hover {
-  background: rgba(128, 128, 128, 0.16);
+  background: var(--surface-3);
+}
+
+.btn:active {
+  transform: translateY(1px);
 }
 
 .btn.primary {
-  background: #2f7d32;
-  border-color: #2f7d32;
-  color: #fff;
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--on-accent);
+  box-shadow: 0 6px 18px rgba(var(--accent-rgb), 0.35);
 }
 
 .btn.primary:hover {
-  background: #276b2a;
+  filter: brightness(1.1);
 }
 
 .btn:disabled {
   opacity: 0.5;
   cursor: default;
+  pointer-events: none;
+}
+
+kbd {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--border-strong);
+  border-bottom-width: 2px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text-3);
+  font: 500 11px/1 var(--font-mono);
 }

@@ -1,32 +1,29 @@
 <script setup>
 import { computed } from 'vue'
+import SvgIcon from '@jamescoyle/vue-icon'
+import { mdiDownload } from '@mdi/js'
 
 const props = defineProps({
   title: { type: String, default: '' },
   percent: { type: Number, default: 0 }
 })
 
-const shown = computed(() => (isNaN(props.percent) ? 0 : Math.floor(props.percent)))
-
-// red → orange → yellow → green as the download moves along
-const barColor = computed(() => {
-  const p = shown.value
-  if (p <= 20) return 'red'
-  if (p <= 45) return 'orange'
-  if (p <= 67) return '#facf6a'
-  if (p <= 80) return 'limegreen'
-  return 'lime'
-})
+const shown = computed(() => (isNaN(props.percent) ? 0 : Math.min(100, Math.floor(props.percent))))
 </script>
 
 <template>
   <div class="download-progress">
-    <div class="row">
-      <span class="title">{{ title }}</span>
-      <span class="percent">{{ shown }}%</span>
-    </div>
-    <div class="track">
-      <span class="bar" :style="{ width: shown + '%', backgroundColor: barColor }"></span>
+    <span class="icon">
+      <svg-icon type="mdi" width="18" height="18" :path="mdiDownload" />
+    </span>
+    <div class="body">
+      <div class="row">
+        <span class="title" :title="title">{{ title }}</span>
+        <span class="percent">{{ shown }}%</span>
+      </div>
+      <div class="track">
+        <span class="bar" :class="{ done: shown >= 100 }" :style="{ width: shown + '%' }"></span>
+      </div>
     </div>
   </div>
 </template>
@@ -34,51 +31,84 @@ const barColor = computed(() => {
 <style scoped>
 .download-progress {
   position: fixed;
-  left: 10px;
-  bottom: 15px;
-  width: 45%;
-  height: 50px;
+  left: 20px;
+  bottom: 20px;
+  z-index: 1800;
   display: flex;
-  flex-direction: column;
-  justify-content: center;
   align-items: center;
-  background: rgba(0, 255, 0, 0.2);
-  border: 1px solid limegreen;
-  border-radius: 16px;
+  gap: 14px;
+  width: min(420px, 46vw);
+  padding: 14px 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-pop);
+  animation: slide-in 0.3s var(--ease);
+}
+
+@keyframes slide-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+}
+
+.icon {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.body {
+  flex: 1;
+  min-width: 0;
 }
 
 .row {
-  width: 95%;
   display: flex;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 9px;
 }
 
 .title {
-  width: 350px;
-  white-space: nowrap;
   overflow: hidden;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
   text-overflow: ellipsis;
 }
 
 .percent {
-  color: white;
+  color: var(--text-2);
+  font: 500 12px/1 var(--font-mono);
 }
 
 .track {
-  position: relative;
-  width: 95%;
-  height: 10px;
-  background: silver;
-  border-radius: 16px;
+  height: 5px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--surface-3);
 }
 
 .bar {
-  position: absolute;
-  top: 0;
-  left: 0;
-  bottom: 0;
-  border-radius: 16px;
-  transition: all 0.4s ease;
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition:
+    width 0.4s ease,
+    background 0.3s ease;
+}
+
+.bar.done {
+  background: var(--success);
 }
 </style>

@@ -3,16 +3,30 @@ import { ref } from 'vue'
 import SvgIcon from '@jamescoyle/vue-icon'
 import { mdiClose, mdiPencil, mdiPlus, mdiTrashCan } from '@mdi/js'
 import { useSites } from '../../composables/useSites'
+import { useTv } from '../../composables/useTv'
 import { blankSite, validateSite } from '../../lib/sites'
 
 const props = defineProps({
-  dark: Boolean,
   // runs a search with an unsaved site config: (site) => Promise<results>
   testSearch: { type: Function, required: true }
 })
 const emit = defineEmits(['close'])
 
 const { sites, isBuiltin, canRemoveSite, saveSite, removeSite } = useSites()
+const tv = useTv()
+
+// M3U playlists of the user's own for the TV section
+const plUrl = ref('')
+const plName = ref('')
+const plError = ref('')
+
+function addPlaylist() {
+  plError.value = tv.addPlaylist(plUrl.value, plName.value)
+  if (!plError.value) {
+    plUrl.value = ''
+    plName.value = ''
+  }
+}
 
 const editing = ref(null)
 const testing = ref(false)
@@ -83,22 +97,30 @@ async function testSite() {
 </script>
 
 <template>
-  <div class="modal-backdrop" :class="{ dark }" @click.self="close">
+  <div class="modal-backdrop" @click.self="close">
     <div class="modal">
       <header>
-        <h2>Источники</h2>
-        <button class="icon-btn" @click="close">
-          <svg-icon type="mdi" width="24" height="24" :path="mdiClose" />
+        <div>
+          <h2>{{ editing ? editing.name || 'Новый источник' : 'Источники' }}</h2>
+          <p class="sub">
+            {{ editing ? 'Как искать и разбирать результаты' : 'Сайты, в которых ищет плеер' }}
+          </p>
+        </div>
+        <button class="icon-btn" title="Закрыть" @click="close">
+          <svg-icon type="mdi" width="20" height="20" :path="mdiClose" />
         </button>
       </header>
 
       <template v-if="!editing">
         <ul class="site-list">
           <li v-for="s in sites" :key="s.id">
-            <span class="site-name"> {{ s.name }} <em v-if="isBuiltin(s)">(встроенный)</em> </span>
+            <span class="avatar">{{ (s.name || '?').charAt(0).toUpperCase() }}</span>
+            <span class="site-name">
+              {{ s.name }} <em v-if="isBuiltin(s)" class="badge">встроенный</em>
+            </span>
             <span class="site-url">{{ s.homeUrl }}</span>
             <button class="icon-btn" title="Изменить" @click="openEditSite(s)">
-              <svg-icon type="mdi" width="20" height="20" :path="mdiPencil" />
+              <svg-icon type="mdi" width="18" height="18" :path="mdiPencil" />
             </button>
             <button
               class="icon-btn"
@@ -106,13 +128,41 @@ async function testSite() {
               :disabled="!canRemoveSite(s)"
               @click="deleteSite(s)"
             >
-              <svg-icon type="mdi" width="20" height="20" :path="mdiTrashCan" />
+              <svg-icon type="mdi" width="18" height="18" :path="mdiTrashCan" />
             </button>
           </li>
         </ul>
         <button class="btn primary" @click="openAddSite">
           <svg-icon type="mdi" width="18" height="18" :path="mdiPlus" /> Добавить сайт
         </button>
+        <div class="playlists">
+          <div class="pl-head">
+            <strong>Свои плейлисты ТВ</strong>
+            <span
+              >Ссылка на M3U-файл (например, от твоего IPTV-провайдера). Каналы появятся в разделе
+              «ТВ».</span
+            >
+          </div>
+          <ul v-if="tv.playlists.value.length" class="pl-list">
+            <li v-for="p in tv.playlists.value" :key="p.id">
+              <span class="pl-name">{{ p.name }}</span>
+              <span class="pl-url">{{ p.url }}</span>
+              <button class="icon-btn" title="Удалить" @click="tv.removePlaylist(p.id)">
+                <svg-icon type="mdi" width="18" height="18" :path="mdiTrashCan" />
+              </button>
+            </li>
+          </ul>
+          <form class="pl-form" @submit.prevent="addPlaylist">
+            <input
+              v-model="plName"
+              class="pl-input narrow"
+              placeholder="Название (необязательно)"
+            />
+            <input v-model="plUrl" class="pl-input" placeholder="https://…/playlist.m3u" />
+            <button type="submit" class="btn primary">Добавить</button>
+          </form>
+          <p v-if="plError" class="pl-error">{{ plError }}</p>
+        </div>
         <p class="hint">
           Совет: для Rutube/VK классы вида <code>wdp-card-…-a1b2</code> меняются — используй
           <code>[class*="card-poster"]</code> вместо точного класса.
@@ -277,200 +327,361 @@ async function testSite() {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.55);
+  z-index: 2000;
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 2000;
+  background: rgba(5, 6, 9, 0.6);
+  backdrop-filter: blur(8px);
+  animation: fade 0.18s ease;
+}
+
+@keyframes fade {
+  from {
+    opacity: 0;
+  }
 }
 
 .modal {
-  width: min(680px, 94vw);
+  width: min(700px, 94vw);
   max-height: 88vh;
+  padding: 24px 26px 26px;
   overflow: auto;
-  background: #fff;
-  color: #111;
-  border-radius: 14px;
-  padding: 20px 22px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-xl);
+  background: var(--surface);
+  box-shadow: var(--shadow-pop);
+  color: var(--text);
+  animation: modal-in 0.28s var(--ease);
 }
 
-.modal-backdrop.dark .modal {
-  background: #1b1b1b;
-  color: #eee;
+@keyframes modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.98);
+  }
 }
 
 .modal header {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  margin-bottom: 14px;
+  margin-bottom: 20px;
 }
 
 .modal h2 {
-  margin: 0;
-  font-size: 18px;
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+
+.sub {
+  margin-top: 2px;
+  color: var(--text-3);
+  font-size: 13px;
 }
 
 .site-list {
-  list-style: none;
+  margin: 0 0 16px;
   padding: 0;
-  margin: 0 0 14px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
 }
 
 .site-list li {
   display: grid;
-  grid-template-columns: 1fr auto auto;
-  grid-template-areas: 'name edit del' 'url edit del';
-  gap: 0 4px;
+  grid-template-columns: 40px 1fr auto auto;
+  grid-template-areas: 'avatar name edit del' 'avatar url edit del';
+  column-gap: 12px;
   align-items: center;
-  padding: 10px 4px;
-  border-bottom: 1px solid rgba(128, 128, 128, 0.2);
+  padding: 11px 12px;
+  border-bottom: 1px solid var(--border);
+  transition: background 0.15s ease;
+}
+
+.site-list li:last-child {
+  border-bottom: none;
+}
+
+.site-list li:hover {
+  background: var(--surface-2);
+}
+
+.avatar {
+  grid-area: avatar;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 16px;
+  font-weight: 700;
 }
 
 .site-list .site-name {
   grid-area: name;
+  font-size: 14px;
   font-weight: 600;
 }
 
-.site-list .site-name em {
-  font-weight: 400;
-  opacity: 0.55;
-  font-size: 12px;
+.badge {
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  color: var(--text-2);
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 
 .site-list .site-url {
   grid-area: url;
+  overflow: hidden;
+  color: var(--text-3);
   font-size: 12px;
-  opacity: 0.6;
-  word-break: break-all;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.playlists {
+  margin-top: 18px;
+  padding: 14px 16px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.pl-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 12px;
+}
+
+.pl-head strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.pl-head span {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.pl-list {
+  margin: 0 0 12px;
+  padding: 0;
+}
+
+.pl-list li {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 12px;
+  align-items: center;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.pl-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.pl-url {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pl-form {
+  display: flex;
+  gap: 8px;
+}
+
+.pl-input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  outline: none;
+  background: var(--surface);
+  color: var(--text);
+  font: 400 13px/1 var(--font-sans);
+}
+
+.pl-input.narrow {
+  flex: none;
+  width: 190px;
+}
+
+.pl-input:focus {
+  border-color: rgba(var(--accent-rgb), 0.75);
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.16);
+}
+
+.pl-error {
+  margin-top: 8px;
+  color: var(--danger);
+  font-size: 12px;
 }
 
 .hint {
+  margin-top: 16px;
+  color: var(--text-3);
   font-size: 12px;
-  opacity: 0.7;
-  line-height: 1.5;
-  margin-top: 14px;
+  line-height: 1.6;
 }
 
 .hint.compact {
   margin: 2px 0 0;
 }
 
-.hint code,
-.site-form code {
-  background: rgba(128, 128, 128, 0.18);
-  padding: 1px 5px;
-  border-radius: 4px;
-  font-size: 11px;
-}
-
 .site-form {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
 }
 
 .site-form label {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
+  color: var(--text-2);
   font-size: 12px;
-  opacity: 0.85;
+  font-weight: 500;
 }
 
 .site-form input,
 .site-form select {
-  padding: 8px 10px;
-  border-radius: 7px;
-  border: 1px solid rgba(128, 128, 128, 0.4);
-  background: transparent;
-  color: inherit;
-  font-size: 13px;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
   outline: none;
+  background: var(--bg);
+  color: var(--text);
+  font: 400 13px/1 var(--font-sans);
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.site-form input::placeholder {
+  color: var(--text-3);
 }
 
 .site-form input:focus,
 .site-form select:focus {
-  border-color: #2f7d32;
+  border-color: rgba(var(--accent-rgb), 0.75);
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.16);
 }
 
 .site-form fieldset {
-  border: 1px solid rgba(128, 128, 128, 0.3);
-  border-radius: 10px;
-  padding: 12px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
+  padding: 14px 16px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.site-form fieldset input,
+.site-form fieldset select {
+  background: var(--surface);
 }
 
 .site-form legend {
+  padding: 0 8px;
+  color: var(--text);
   font-size: 12px;
   font-weight: 600;
-  padding: 0 6px;
-  opacity: 0.8;
+  letter-spacing: 0.02em;
 }
 
 .site-form label.row {
   flex-direction: row;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
 }
 
 .site-form label.row > span {
-  min-width: 110px;
+  min-width: 120px;
 }
 
-.site-form label.row input {
+.site-form label.row input,
+.site-form label.row select {
   flex: 1;
 }
 
 .site-form label.row input.narrow {
   flex: none;
-  max-width: 90px;
+  max-width: 96px;
 }
 
 .site-form label.chk {
   flex-direction: row;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   white-space: nowrap;
 }
 
+.site-form label.chk input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
+
 .test-box {
-  border: 1px dashed rgba(128, 128, 128, 0.5);
-  border-radius: 8px;
-  padding: 10px;
+  padding: 12px 14px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-md);
   font-size: 13px;
 }
 
 .test-box .err {
-  color: #d33;
+  color: var(--danger);
 }
 
 .test-sample {
   display: flex;
   gap: 10px;
-  margin-top: 8px;
+  margin-top: 10px;
 }
 
 .test-sample > div {
   width: 33%;
+  color: var(--text-2);
   font-size: 11px;
 }
 
 .test-sample img {
   width: 100%;
-  aspect-ratio: 16/9;
+  aspect-ratio: 16 / 9;
+  margin-bottom: 4px;
+  border-radius: 8px;
+  background: var(--surface-3);
   object-fit: cover;
-  border-radius: 5px;
-  background: #000;
 }
 
 .form-actions {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-top: 4px;
+  margin-top: 6px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
 }
 
 .spacer {

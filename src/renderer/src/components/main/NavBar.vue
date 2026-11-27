@@ -1,14 +1,16 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import SvgIcon from '@jamescoyle/vue-icon'
 import {
   mdiClose,
-  mdiCog,
+  mdiCogOutline,
   mdiLoading,
   mdiMagnify,
   mdiMicrophone,
-  mdiToggleSwitch,
-  mdiToggleSwitchOffOutline,
+  mdiPlayBoxOutline,
+  mdiTelevisionClassic,
+  mdiWeatherNight,
+  mdiWeatherSunny,
   mdiWindowClose,
   mdiWindowMaximize,
   mdiWindowMinimize,
@@ -22,17 +24,21 @@ defineProps({
   shazamState: { type: String, default: 'idle' }
 })
 const query = defineModel('query', { type: String, default: '' })
+// 'video' (search the sources) or 'tv' (live channels of every country)
+const mode = defineModel('mode', { type: String, default: 'video' })
 const emit = defineEmits(['search', 'shazam', 'settings', 'toggle-theme'])
 
 const { sites, activeSiteId } = useSites()
 const { history, removeFromHistory } = useSearchHistory()
+
+const inputEl = ref(null)
 
 // Suggestions show only while typing, so the list never covers the results.
 const suggestOpen = ref(false)
 const suggestions = computed(() => {
   const text = query.value.trim().toLowerCase()
   if (!suggestOpen.value || !text) return []
-  return history.value.filter((item) => item.toLowerCase().includes(text))
+  return history.value.filter((item) => item.toLowerCase().includes(text)).slice(0, 8)
 })
 
 function submit() {
@@ -42,24 +48,41 @@ function submit() {
 
 function pickSuggestion(text) {
   suggestOpen.value = false
+  query.value = text
   emit('search', text)
+}
+
+function clearQuery() {
   query.value = ''
+  inputEl.value?.focus()
 }
 
 const SHAZAM_TITLES = {
-  idle: 'Что за трек? (микрофон)',
+  idle: 'Что за трек? Слушаю то, что играет на компьютере',
   listening: 'Слушаю… нажми ещё раз, чтобы распознать сейчас',
   recognizing: 'Распознаю…'
 }
 
+// Ctrl+K or "/" jumps to the search box from anywhere.
+function onHotkey(e) {
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '')
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault()
+    inputEl.value?.focus()
+    inputEl.value?.select()
+  } else if (e.key === '/' && !typing) {
+    e.preventDefault()
+    inputEl.value?.focus()
+  }
+}
+
 /* ------------------------------------------------------------------ *
- *  Custom window controls (replace the native title-bar-overlay buttons,
- *  which dim on window blur and can't be restyled to match the rest of
- *  this — always fully opaque — toolbar).
+ *  Custom window controls (the window is frameless).
  * ------------------------------------------------------------------ */
 const isMaximized = ref(false)
 const { minimize, maximize, close } = window.api
 onMounted(() => {
+  window.addEventListener('keydown', onHotkey)
   window.api
     .isMaximized()
     .then((v) => {
@@ -70,273 +93,495 @@ onMounted(() => {
     isMaximized.value = !!v
   })
 })
+onBeforeUnmount(() => window.removeEventListener('keydown', onHotkey))
 </script>
 
 <template>
-  <div class="nav">
-    <select v-model="activeSiteId" class="source-select" title="Источник">
-      <option v-for="s in sites" :key="s.id" :value="s.id">{{ s.name }}</option>
-    </select>
-    <div class="search">
-      <input
-        v-model="query"
-        type="search"
-        placeholder="Search..."
-        @input="suggestOpen = true"
-        @blur="suggestOpen = false"
-        @keyup.enter="submit"
-      />
-      <button @click="submit">
-        <svg-icon type="mdi" :path="mdiMagnify" />
-      </button>
-    </div>
-    <!-- mousedown.prevent keeps focus in the input, so blur doesn't close the list mid-click -->
-    <div v-if="suggestions.length" class="suggest" :class="{ dark }">
-      <ul>
-        <li v-for="s in suggestions" :key="s" @mousedown.prevent="pickSuggestion(s)">
-          <span>{{ s }}</span>
-          <button @mousedown.prevent.stop="removeFromHistory(s)">
-            <svg-icon type="mdi" :path="mdiClose" />
+  <header class="header">
+    <div class="top">
+      <div class="brand">
+        <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="9" fill="var(--accent)" />
+          <path
+            d="M12.5 9.8v12.4a1 1 0 0 0 1.5.86l10-6.2a1 1 0 0 0 0-1.72l-10-6.2a1 1 0 0 0-1.5.86z"
+            fill="#fff"
+          />
+        </svg>
+        <span class="wordmark">media<i>.</i></span>
+      </div>
+
+      <div class="search-wrap">
+        <div class="search" :class="{ filled: query }">
+          <svg-icon class="lead" type="mdi" width="20" height="20" :path="mdiMagnify" />
+          <input
+            ref="inputEl"
+            v-model="query"
+            type="text"
+            spellcheck="false"
+            :placeholder="mode === 'tv' ? 'Поиск канала или страны' : 'Поиск видео'"
+            @input="suggestOpen = true"
+            @blur="suggestOpen = false"
+            @keyup.enter="submit"
+            @keydown.esc="$event.target.blur()"
+          />
+          <button v-if="query" class="clear" title="Очистить" @click="clearQuery">
+            <svg-icon type="mdi" width="16" height="16" :path="mdiClose" />
           </button>
-        </li>
-      </ul>
+          <kbd v-else class="hint">Ctrl K</kbd>
+          <button class="go" @click="submit">Найти</button>
+        </div>
+        <!-- mousedown.prevent keeps focus in the input, so blur doesn't close the list mid-click -->
+        <ul v-if="suggestions.length" class="suggest">
+          <li v-for="s in suggestions" :key="s" @mousedown.prevent="pickSuggestion(s)">
+            <svg-icon type="mdi" width="16" height="16" :path="mdiMagnify" />
+            <span>{{ s }}</span>
+            <button title="Убрать из истории" @mousedown.prevent.stop="removeFromHistory(s)">
+              <svg-icon type="mdi" width="16" height="16" :path="mdiClose" />
+            </button>
+          </li>
+        </ul>
+      </div>
+
+      <div class="actions">
+        <button
+          class="icon-btn shazam-btn"
+          :class="{ listening: shazamState === 'listening', busy: shazamState === 'recognizing' }"
+          :title="SHAZAM_TITLES[shazamState]"
+          @click="emit('shazam')"
+        >
+          <svg-icon
+            v-if="shazamState === 'recognizing'"
+            type="mdi"
+            width="20"
+            height="20"
+            class="spin"
+            :path="mdiLoading"
+          />
+          <svg-icon v-else type="mdi" width="20" height="20" :path="mdiMicrophone" />
+        </button>
+        <button class="icon-btn" title="Источники" @click="emit('settings')">
+          <svg-icon type="mdi" width="20" height="20" :path="mdiCogOutline" />
+        </button>
+        <button
+          class="icon-btn"
+          :title="dark ? 'Светлая тема' : 'Тёмная тема'"
+          @click="emit('toggle-theme')"
+        >
+          <svg-icon
+            type="mdi"
+            width="20"
+            height="20"
+            :path="dark ? mdiWeatherSunny : mdiWeatherNight"
+          />
+        </button>
+      </div>
+
+      <div class="win-controls">
+        <button class="win-btn" title="Свернуть" @click="minimize">
+          <svg-icon
+            type="mdi"
+            width="15"
+            height="15"
+            fill="currentColor"
+            :path="mdiWindowMinimize"
+          />
+        </button>
+        <button
+          class="win-btn"
+          :title="isMaximized ? 'Восстановить' : 'Развернуть'"
+          @click="maximize"
+        >
+          <svg-icon
+            type="mdi"
+            width="15"
+            height="15"
+            fill="currentColor"
+            :path="isMaximized ? mdiWindowRestore : mdiWindowMaximize"
+          />
+        </button>
+        <button class="win-btn close" title="Закрыть" @click="close">
+          <svg-icon type="mdi" width="15" height="15" fill="currentColor" :path="mdiWindowClose" />
+        </button>
+      </div>
     </div>
-    <button
-      class="icon-btn shazam-btn"
-      :class="{ listening: shazamState === 'listening', busy: shazamState === 'recognizing' }"
-      :title="SHAZAM_TITLES[shazamState]"
-      @click="emit('shazam')"
-    >
-      <svg-icon
-        v-if="shazamState === 'recognizing'"
-        type="mdi"
-        width="24"
-        height="24"
-        class="spin"
-        :path="mdiLoading"
-      />
-      <svg-icon v-else type="mdi" width="24" height="24" :path="mdiMicrophone" />
-    </button>
-    <button class="icon-btn" title="Настройка сайтов" @click="emit('settings')">
-      <svg-icon type="mdi" width="26" height="26" :path="mdiCog" />
-    </button>
-    <div class="toggle" title="Тема" @click="emit('toggle-theme')">
-      <svg-icon
-        type="mdi"
-        width="34"
-        height="34"
-        :path="dark ? mdiToggleSwitch : mdiToggleSwitchOffOutline"
-      />
-    </div>
-    <div class="win-controls">
-      <button class="win-btn" title="Свернуть" @click="minimize">
-        <svg-icon type="mdi" width="16" height="16" fill="currentColor" :path="mdiWindowMinimize" />
-      </button>
+
+    <nav class="sources" aria-label="Источники">
+      <div class="modes" role="tablist">
+        <button
+          class="mode"
+          :class="{ active: mode === 'video' }"
+          role="tab"
+          :aria-selected="mode === 'video'"
+          @click="mode = 'video'"
+        >
+          <svg-icon type="mdi" width="16" height="16" :path="mdiPlayBoxOutline" />
+          Видео
+        </button>
+        <button
+          class="mode"
+          :class="{ active: mode === 'tv' }"
+          role="tab"
+          :aria-selected="mode === 'tv'"
+          @click="mode = 'tv'"
+        >
+          <svg-icon type="mdi" width="16" height="16" :path="mdiTelevisionClassic" />
+          ТВ
+        </button>
+      </div>
+      <template v-if="mode === 'video'">
+        <span class="sources-sep"></span>
+        <span class="sources-label">Источник</span>
+      </template>
       <button
-        class="win-btn"
-        :title="isMaximized ? 'Восстановить' : 'Развернуть'"
-        @click="maximize"
+        v-for="s in mode === 'video' ? sites : []"
+        :key="s.id"
+        class="chip"
+        :class="{ active: s.id === activeSiteId }"
+        @click="activeSiteId = s.id"
       >
-        <svg-icon
-          type="mdi"
-          width="16"
-          height="16"
-          fill="currentColor"
-          :path="isMaximized ? mdiWindowRestore : mdiWindowMaximize"
-        />
+        {{ s.name }}
       </button>
-      <button class="win-btn close" title="Закрыть" @click="close">
-        <svg-icon type="mdi" width="16" height="16" fill="currentColor" :path="mdiWindowClose" />
-      </button>
-    </div>
-  </div>
+    </nav>
+  </header>
 </template>
 
 <style scoped>
-.nav {
-  display: flex;
-  align-items: center;
-  padding: 14px 24px;
-  border-bottom: 1px solid rgba(128, 128, 128, 0.25);
+.header {
   position: sticky;
   top: 0;
-  margin: 0;
-  background: inherit;
   z-index: 10;
+  background: var(--bg-glass);
+  backdrop-filter: blur(18px) saturate(1.4);
+  border-bottom: 1px solid var(--border);
+}
+
+.top {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  height: var(--header-h);
+  padding: 0 0 0 24px;
   -webkit-app-region: drag;
 }
 
-.nav .icon-btn {
-  margin-left: 8px;
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 132px;
 }
 
-.source-select {
+.logo {
+  width: 28px;
+  height: 28px;
+  filter: drop-shadow(0 4px 10px rgba(var(--accent-rgb), 0.45));
+}
+
+.wordmark {
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+}
+
+.wordmark i {
+  color: var(--accent);
+  font-style: normal;
+}
+
+.search-wrap {
+  position: relative;
+  flex: 1;
+  max-width: 680px;
+  margin: 0 auto;
   -webkit-app-region: no-drag;
-  margin-right: 12px;
-  padding: 7px 10px;
-  border-radius: 8px;
-  border: 1px solid rgba(128, 128, 128, 0.4);
-  background: inherit;
-  color: inherit;
-  font-size: 13px;
-  cursor: pointer;
-  outline: none;
-}
-
-.source-select option {
-  color: #f0f0f0;
 }
 
 .search {
-  flex: 1;
-  max-width: 600px;
-  -webkit-app-region: no-drag;
   display: flex;
   align-items: center;
-  border: 1px solid rgba(128, 128, 128, 0.4);
+  gap: 8px;
+  height: 42px;
+  padding: 0 5px 0 14px;
+  border: 1px solid var(--border);
   border-radius: 999px;
-  overflow: hidden;
-  background: transparent;
+  background: var(--surface);
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.search:hover {
+  border-color: var(--border-strong);
+}
+
+.search:focus-within {
+  border-color: rgba(var(--accent-rgb), 0.7);
+  box-shadow: 0 0 0 4px rgba(var(--accent-rgb), 0.15);
+}
+
+.search .lead {
+  flex: none;
+  color: var(--text-3);
 }
 
 .search input {
   flex: 1;
+  min-width: 0;
   border: none;
   outline: none;
   background: transparent;
-  color: inherit;
-  font-size: 14px;
+  color: var(--text);
+  font: 400 14px/1 var(--font-sans);
 }
 
-.search button {
-  border: none;
-  background: none;
-  padding: 0 16px;
-  cursor: pointer;
+.search input::placeholder {
+  color: var(--text-3);
+}
+
+.search .clear {
   display: flex;
   align-items: center;
-  color: inherit;
-  transition: background 0.2s ease;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 50%;
+  background: var(--surface-3);
+  color: var(--text-2);
+  cursor: pointer;
 }
 
-.search button:hover {
-  background: rgba(128, 128, 128, 0.25);
+.search .clear:hover {
+  color: var(--text);
+}
+
+.search .go {
+  flex: none;
+  height: 32px;
+  padding: 0 16px;
+  border: none;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: 600 13px/1 var(--font-sans);
+  cursor: pointer;
+  transition: filter 0.15s ease;
+}
+
+.search .go:hover {
+  filter: brightness(1.12);
 }
 
 .suggest {
-  -webkit-app-region: no-drag;
   position: absolute;
-  top: 52px;
-  left: 140px;
-  width: 560px;
-  max-height: 260px;
-  overflow: auto;
-  background: #fff;
-  color: #0f0f0f;
-  border: 1px solid rgba(128, 128, 128, 0.4);
-  border-radius: 10px;
-  z-index: 20;
+  top: 48px;
+  left: 0;
+  right: 0;
+  padding: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-pop);
+  animation: pop 0.14s var(--ease);
 }
 
-.suggest.dark {
-  background: #1c1c1c;
-  color: #f1f1f1;
-}
-
-.suggest ul {
-  padding: 0;
-  margin: 0;
+@keyframes pop {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
 }
 
 .suggest li {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  list-style: none;
-  padding: 8px 12px;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: var(--r-sm);
+  color: var(--text-2);
+  font-size: 14px;
   cursor: pointer;
+}
+
+.suggest li span {
+  flex: 1;
+  overflow: hidden;
+  color: var(--text);
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .suggest li:hover {
-  background: rgba(128, 128, 128, 0.18);
+  background: var(--surface-2);
 }
 
-.suggest button {
-  padding: 0;
+.suggest li button {
+  display: flex;
+  padding: 3px;
   border: none;
+  border-radius: 6px;
   background: transparent;
-  color: inherit;
+  color: var(--text-3);
   cursor: pointer;
+}
+
+.suggest li button:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
 }
 
 .shazam-btn.listening {
-  color: #ff5c5c;
-  opacity: 1;
-  animation: shazam-pulse 1s ease-in-out infinite;
+  background: rgba(240, 86, 107, 0.16);
+  color: var(--danger);
+  animation: listen 1.2s ease-in-out infinite;
 }
 
 .shazam-btn.busy {
-  opacity: 1;
+  color: var(--accent-text);
 }
 
-@keyframes shazam-pulse {
+@keyframes listen {
   0%,
   100% {
-    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(240, 86, 107, 0.45);
   }
 
   50% {
-    transform: scale(1.18);
+    box-shadow: 0 0 0 8px rgba(240, 86, 107, 0);
   }
 }
 
-.toggle {
-  -webkit-app-region: no-drag;
-  display: flex;
-  align-items: center;
-  cursor: pointer;
-  color: inherit;
-  opacity: 0.85;
-  transition: opacity 0.2s ease;
-}
-
-.toggle:hover {
-  opacity: 1;
-}
-
 .win-controls {
-  -webkit-app-region: no-drag;
   display: flex;
-  align-items: stretch;
-  height: 32px;
-  /* fill the full nav height, flush to the window's top-right corner */
-  margin: -14px -24px -14px auto;
+  align-self: flex-start;
+  height: 36px;
+  margin-left: 6px;
+  -webkit-app-region: no-drag;
 }
 
 .win-btn {
-  -webkit-app-region: no-drag;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 46px;
   border: none;
   background: transparent;
-  color: inherit;
+  color: var(--text-2);
   cursor: pointer;
-  opacity: 0.85;
   transition:
     background 0.15s ease,
-    opacity 0.15s ease;
+    color 0.15s ease;
 }
 
 .win-btn:hover {
-  background: rgba(128, 128, 128, 0.25);
-  opacity: 1;
+  background: var(--surface-2);
+  color: var(--text);
 }
 
 .win-btn.close:hover {
   background: #e81123;
   color: #fff;
-  opacity: 1;
+}
+
+.sources {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 24px 12px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.sources::-webkit-scrollbar {
+  display: none;
+}
+
+.modes {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+}
+
+.mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 14px 0 11px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-2);
+  font: 600 13px/1 var(--font-sans);
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    color 0.15s ease;
+}
+
+.mode:hover {
+  color: var(--text);
+}
+
+.mode.active {
+  background: var(--accent);
+  color: var(--on-accent);
+  box-shadow: 0 4px 14px rgba(var(--accent-rgb), 0.35);
+}
+
+.sources-sep {
+  flex: none;
+  width: 1px;
+  height: 20px;
+  margin: 0 6px;
+  background: var(--border-strong);
+}
+
+.sources-label {
+  flex: none;
+  margin-right: 4px;
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.chip {
+  flex: none;
+  height: 30px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-2);
+  font: 500 13px/1 var(--font-sans);
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease;
+}
+
+.chip:hover {
+  border-color: var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.chip.active {
+  border-color: rgba(var(--accent-rgb), 0.55);
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 </style>
