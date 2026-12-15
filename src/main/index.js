@@ -1,10 +1,41 @@
-import { app, shell, BrowserWindow, ipcMain, session, nativeImage, desktopCapturer } from 'electron'
+import {
+  app,
+  shell,
+  BrowserWindow,
+  ipcMain,
+  session,
+  nativeImage,
+  desktopCapturer,
+  net
+} from 'electron'
 import { execFile, spawn } from 'child_process'
-import { randomUUID } from 'crypto'
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
-import { loadChannels, loadPlaylist } from './tv'
+import { findFilmInFrames, framesFromLink } from './movie'
+import { shazamLookup, songFromFile, songFromLink } from './shazam'
+import {
+  forgetRecording,
+  listRecordings,
+  saveClip,
+  saveScreenshot,
+  showInFolder,
+  startRecording,
+  stopAllRecordings,
+  stopRecording
+} from './extras'
+import { countryGuideUrl, guideFor } from './epg'
+import { vkSearch } from './vk'
+import { closePip, openPip, pipBack, pipContentsId, pipState } from './pip'
+import { setRemoteState, startRemote, stopRemote } from './remote'
+import { loadChannels, loadPlaylist, probeStreams } from './tv'
+import {
+  initInstagram,
+  instagramArgs,
+  instagramLoggedIn,
+  instagramLogin,
+  instagramLogout
+} from './instagram'
 
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
 
@@ -18,6 +49,19 @@ const BIN_NAMES = {
 }
 const binNames = BIN_NAMES[process.platform] || { ytDlp: 'yt-dlp', ffmpeg: 'ffmpeg' }
 let tvSession = null // { referrer, userAgent } of the TV channel that is playing
+let mainWin = null
+const toMain = (channel, payload) => {
+  if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send(channel, payload)
+}
+
+// the page of the app, also for the floating player (with #pip)
+function loadPage(win, hash = '') {
+  if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
+    win.loadURL(process.env['ELECTRON_RENDERER_URL'] + (hash ? '#' + hash : ''))
+  } else {
+    win.loadFile(join(__dirname, '../renderer/index.html'), hash ? { hash } : undefined)
+  }
+}
 const ytDlpPath = join(binPath, binNames.ytDlp)
 const ffmpegPath = join(binPath, binNames.ffmpeg)
 
@@ -44,7 +88,16 @@ function pickFormat(format) {
 // Common yt-dlp arguments. The URL goes after `--` so a value that starts
 // with "-" can never be read as an option.
 function ytDlpArgs(url, ...options) {
-  return ['--user-agent', BROWSER_UA, '--no-playlist', '--no-warnings', ...options, '--', url]
+  return [
+    '--user-agent',
+    BROWSER_UA,
+    '--no-playlist',
+    '--no-warnings',
+    ...instagramArgs(url),
+    ...options,
+    '--',
+    url
+  ]
 }
 
 function liveNotStarted(errorMsg) {
@@ -107,6 +160,7 @@ function playInfo(info) {
 
   return {
     success: true,
+    subtitles: subtitleTracks(info),
     master: master ? master.url : null,
     video: v?.url || '',
     audio: a?.url || '',
@@ -115,6 +169,30 @@ function playInfo(info) {
     title: info.title || '',
     userAgent: BROWSER_UA
   }
+}
+
+// Subtitles the site has: the ones people made, and for YouTube also the automatic ones in
+// the original language and machine-translated into Russian and English.
+// json3 (YouTube's own) is preferred: its automatic captions have no repeated lines.
+function subtitleTracks(info) {
+  const out = []
+  const pick = (formats) =>
+    (formats || []).find((f) => f.ext === 'json3') || (formats || []).find((f) => f.ext === 'vtt')
+  for (const [lang, formats] of Object.entries(info.subtitles || {})) {
+    if (lang === 'live_chat') continue
+    const f = pick(formats)
+    if (f?.url) out.push({ lang, url: f.url, ext: f.ext, auto: false })
+  }
+  const auto = info.automatic_captions || {}
+  const original = Object.keys(auto).find((k) => k.endsWith('-orig'))
+  for (const lang of [original, 'ru', 'en'].filter(Boolean)) {
+    if (out.some((t) => t.lang === lang)) continue
+    const f = pick(auto[lang])
+    if (f?.url) {
+      out.push({ lang, url: f.url, ext: f.ext, auto: true, original: lang === original })
+    }
+  }
+  return out
 }
 
 function registerIpc() {
@@ -161,44 +239,29 @@ function registerIpc() {
     return await res.json()
   })
 
-  // Song recognition through Shazam's own key-less endpoint. The page computes the
-  // audio fingerprint (lib/shazamSignature.js); only that goes over the network.
-  ipcMain.handle('shazam-recognize', async (_, signature) => {
-    if (!signature || typeof signature.uri !== 'string') throw new Error('Пустая запись')
-    const res = await fetch(
-      `https://amp.shazam.com/discovery/v5/ru/RU/iphone/-/tag/${randomUUID().toUpperCase()}/${randomUUID().toUpperCase()}` +
-        '?sync=true&webv3=true&sampling=true&connected=&shazamapiversion=v3&sharehub=true' +
-        '&hubv5minorversion=v5.1&hidelb=true&video=v3',
-      {
-        method: 'POST',
-        signal: AbortSignal.timeout(20000),
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: '*/*',
-          'X-Shazam-Platform': 'IPHONE',
-          'X-Shazam-AppVersion': '14.1.0',
-          'Accept-Language': 'ru',
-          'User-Agent': 'Shazam/3685 CFNetwork/1197 Darwin/20.0.0'
-        },
-        body: JSON.stringify({
-          timezone: 'Europe/Moscow',
-          signature: { uri: signature.uri, samplems: signature.samplems },
-          timestamp: Date.now(),
-          context: {},
-          geolocation: {}
-        })
-      }
-    )
-    if (!res.ok) throw new Error('Shazam HTTP ' + res.status)
-    const json = await res.json()
-    const track = json.track
-    if (!track || !json.matches?.length) return null
-    return {
-      title: track.title || '',
-      artist: track.subtitle || '',
-      cover: track.images?.coverart || ''
+  // Song recognition: the page fingerprints the sound (lib/shazamSignature.js), only the
+  // fingerprint goes to Shazam (shazam.js).
+  ipcMain.handle('shazam-recognize', (_, signature) => shazamLookup(signature))
+
+  // the song in a video behind a link: its sound is fingerprinted here (see shazam.js)
+  ipcMain.handle('shazam-link', (_, link) => {
+    const url = String(link || '').trim()
+    if (!/^https?:\/\/\S+$/i.test(url)) {
+      throw new Error('Нужна ссылка, которая начинается с http:// или https://')
     }
+    return songFromLink(url, {
+      ytDlpPath,
+      ffmpegPath,
+      userAgent: BROWSER_UA,
+      extraArgs: instagramArgs(url)
+    })
   })
+  // Instagram: the user's own login, used by yt-dlp for reels shown only to logged-in people
+  ipcMain.handle('instagram-status', () => instagramLoggedIn())
+  ipcMain.handle('instagram-login', () => instagramLogin(mainWin, BROWSER_UA))
+  ipcMain.handle('instagram-logout', () => instagramLogout())
+  // ...and in an audio or video file of the user's (a path from the file picker)
+  ipcMain.handle('shazam-file', (_, file) => songFromFile(String(file || ''), { ffmpegPath }))
 
   ipcMain.handle('tv-channels', (event) =>
     loadChannels(() => {
@@ -209,6 +272,137 @@ function registerIpc() {
   // Headers a TV channel wants (Referer / User-Agent). Applied to the page's own
   // stream requests while that channel plays; null clears them.
   ipcMain.handle('tv-playlist', (_, url) => loadPlaylist(url))
+
+  // "What film is this?" — frames come from the page (a picture, a file, the player) or
+  // are taken from a link here; Yandex's image search names the film.
+  ipcMain.handle('movie-find', async (_, req) => {
+    let frames
+    if (req?.link) {
+      const link = String(req.link).trim()
+      if (!/^https?:\/\/\S+$/i.test(link)) {
+        throw new Error('Нужна ссылка, которая начинается с http:// или https://')
+      }
+      frames = await framesFromLink(link, {
+        ytDlpPath,
+        ffmpegPath,
+        userAgent: BROWSER_UA,
+        extraArgs: instagramArgs(link)
+      })
+    } else {
+      frames = (req?.frames || []).map((b) => Buffer.from(b))
+    }
+    if (!frames.length) throw new Error('Не удалось получить кадр')
+    return findFilmInFrames(frames)
+  })
+
+  ipcMain.handle('tv-probe', (_, items) => probeStreams(items, BROWSER_UA))
+
+  // ---- the player's extras: subtitles, screenshots, clips, recordings
+  ipcMain.handle('subs-fetch', async (_, url) => {
+    if (!/^https?:\/\//i.test(String(url || ''))) throw new Error('bad subtitles link')
+    const res = await net.fetch(url, {
+      headers: { 'User-Agent': BROWSER_UA },
+      signal: AbortSignal.timeout(30000)
+    })
+    if (!res.ok) throw new Error('Субтитры не загрузились: ' + res.status)
+    return (await res.text()).slice(0, 4 * 1024 * 1024)
+  })
+  ipcMain.handle('capture-save', (_, bytes, title) => saveScreenshot(bytes, title))
+  ipcMain.handle('show-in-folder', (_, file) => showInFolder(file))
+  let jobCount = 0
+  ipcMain.handle('clip-save', async (event, req) => {
+    const job = {
+      id: 'j' + ++jobCount,
+      title: String(req?.title || ''),
+      format: req?.format || 'mp4',
+      percent: 0,
+      state: 'working'
+    }
+    let sentAt = 0
+    const send = (force) => {
+      if (!force && Date.now() - sentAt < 300) return
+      sentAt = Date.now()
+      if (!event.sender.isDestroyed()) event.sender.send('clip-progress', { ...job })
+    }
+    send(true)
+    try {
+      job.file = await saveClip(
+        {
+          ...req,
+          userAgent: req?.userAgent || BROWSER_UA,
+          // a TV channel's own Referer / User-Agent
+          ...(req?.live && tvSession
+            ? {
+                referrer: tvSession.referrer || req.referrer,
+                userAgent: tvSession.userAgent || BROWSER_UA
+              }
+            : {})
+        },
+        ffmpegPath,
+        (percent) => {
+          job.percent = Math.round(percent)
+          send(false)
+        }
+      )
+      job.state = 'done'
+      job.percent = 100
+      send(true)
+      return job.file
+    } catch (e) {
+      job.state = 'failed'
+      job.error = String(e?.message || e)
+      send(true)
+      throw e
+    }
+  })
+  const recordingsChanged = () => toMain('rec-update', listRecordings())
+  ipcMain.handle('rec-start', (_, req) =>
+    startRecording(
+      {
+        url: String(req?.url || ''),
+        title: req?.title,
+        referrer: req?.referrer || '',
+        userAgent: req?.userAgent || BROWSER_UA
+      },
+      ffmpegPath,
+      recordingsChanged
+    )
+  )
+  ipcMain.handle('rec-stop', (_, id) => stopRecording(id))
+  ipcMain.handle('rec-list', () => listRecordings())
+  ipcMain.handle('rec-forget', (_, id) => {
+    forgetRecording(id)
+    recordingsChanged()
+  })
+
+  // what is on a TV channel now and next: the playlist's own guide, or the country's
+  ipcMain.handle('tv-guide', (_, req) =>
+    guideFor({
+      url: req?.url || countryGuideUrl(req?.code),
+      tvgId: req?.tvgId || '',
+      name: req?.name || ''
+    })
+  )
+
+  // ---- the floating player
+  ipcMain.handle('pip-open', (_, payload) => {
+    if (!mainWin) return
+    openPip(payload, {
+      mainWindow: mainWin,
+      preload: join(__dirname, '../preload/index.js'),
+      load: loadPage
+    })
+  })
+  ipcMain.on('pip-state', (_, state) => pipState(state))
+  ipcMain.on('pip-back', (_, state) => mainWin && pipBack(state, mainWin))
+  ipcMain.on('pip-close', () => closePip())
+
+  // ---- the phone remote
+  ipcMain.handle('remote-start', () => startRemote((command) => toMain('remote-cmd', command)))
+  ipcMain.handle('remote-stop', () => stopRemote())
+  ipcMain.on('remote-state', (_, state) => setRemoteState(state))
+
+  ipcMain.handle('vk-search', (_, query, offset) => vkSearch(query, Number(offset) || 0))
 
   ipcMain.handle('tv-session', (_, headers) => {
     tvSession = headers
@@ -290,7 +484,7 @@ function registerIpc() {
 }
 
 function createWindow() {
-  const mainWindow = new BrowserWindow({
+  const mainWindow = (mainWin = new BrowserWindow({
     width: 1024,
     height: 700,
     show: false,
@@ -305,7 +499,7 @@ function createWindow() {
       sandbox: false,
       webviewTag: true
     }
-  })
+  }))
 
   BROWSER_UA = toPlainChromeUA(mainWindow.webContents.getUserAgent())
   mainWindow.webContents.setUserAgent(BROWSER_UA)
@@ -358,7 +552,8 @@ function createWindow() {
   // request of the app page (not of the scraping webview) is treated as stream media.
   const isTvRequest = (details) =>
     !!tvSession &&
-    details.webContentsId === mainWindow.webContents.id &&
+    (details.webContentsId === mainWindow.webContents.id ||
+      details.webContentsId === pipContentsId()) &&
     (details.resourceType === 'media' || details.resourceType === 'xhr')
   const isStreamMedia = (details) => {
     const k = details.resourceType
@@ -418,15 +613,17 @@ function createWindow() {
     return { action: 'deny' }
   })
 
-  if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
-    mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
-  } else {
-    mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
-  }
+  loadPage(mainWindow)
+  mainWindow.on('closed', () => {
+    closePip()
+    stopRemote()
+    mainWin = null
+  })
 }
 
 app.whenReady().then(() => {
   electronApp.setAppUserModelId('com.electron')
+  initInstagram()
 
   app.on('browser-window-created', (_, window) => {
     optimizer.watchWindowShortcuts(window)
@@ -439,6 +636,9 @@ app.whenReady().then(() => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
 })
+
+// recordings in progress are finished properly
+app.on('before-quit', () => stopAllRecordings())
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {

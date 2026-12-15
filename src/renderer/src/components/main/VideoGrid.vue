@@ -1,8 +1,21 @@
 <script setup>
 import SvgIcon from '@jamescoyle/vue-icon'
-import { mdiDownload, mdiPause, mdiPlay } from '@mdi/js'
+import {
+  mdiClockCheckOutline,
+  mdiClockOutline,
+  mdiDownload,
+  mdiPause,
+  mdiPlay,
+  mdiPlaylistCheck,
+  mdiPlaylistPlus
+} from '@mdi/js'
 import { QUALITIES } from '../../composables/useDownloads'
+import { useLibrary } from '../../composables/useLibrary'
+import { useSites } from '../../composables/useSites'
 import { fmtTime } from '../../lib/format'
+
+const lib = useLibrary()
+const { activeSiteId } = useSites()
 
 defineProps({
   videos: { type: Array, required: true },
@@ -60,6 +73,39 @@ function onDownloadChange(video, e) {
             <option v-for="q in QUALITIES" :key="q" :value="q">{{ q }}p</option>
           </select>
         </label>
+
+        <div class="lib-btns" @click.stop>
+          <button
+            :class="{ on: lib.isLater(video.id) }"
+            :title="lib.isLater(video.id) ? 'Убрать из «Смотреть позже»' : 'Смотреть позже'"
+            @click.stop="lib.toggleLater(video, activeSiteId)"
+          >
+            <svg-icon
+              type="mdi"
+              width="17"
+              height="17"
+              fill="currentColor"
+              :path="lib.isLater(video.id) ? mdiClockCheckOutline : mdiClockOutline"
+            />
+          </button>
+          <button
+            :class="{ on: lib.inQueue(video.id) }"
+            :title="lib.inQueue(video.id) ? 'Убрать из очереди' : 'Добавить в очередь'"
+            @click.stop="
+              lib.inQueue(video.id)
+                ? lib.removeFromQueue(video.id)
+                : lib.enqueue(video, activeSiteId)
+            "
+          >
+            <svg-icon
+              type="mdi"
+              width="17"
+              height="17"
+              fill="currentColor"
+              :path="lib.inQueue(video.id) ? mdiPlaylistCheck : mdiPlaylistPlus"
+            />
+          </button>
+        </div>
 
         <div
           v-if="video.id === currentId && duration"
@@ -272,6 +318,45 @@ function onDownloadChange(video, e) {
 .video-card:hover .download {
   opacity: 1;
   transform: none;
+}
+
+.lib-btns {
+  position: absolute;
+  top: 46px;
+  right: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  opacity: 0;
+  transform: translateY(-4px);
+  transition:
+    opacity 0.2s ease,
+    transform 0.2s var(--ease);
+}
+
+.video-card:hover .lib-btns {
+  opacity: 1;
+  transform: none;
+}
+
+.lib-btns button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(8, 9, 12, 0.72);
+  backdrop-filter: blur(6px);
+  color: #fff;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.lib-btns button:hover,
+.lib-btns button.on {
+  background: var(--accent);
 }
 
 .download:hover {

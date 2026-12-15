@@ -3,7 +3,15 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import SvgIcon from '@jamescoyle/vue-icon'
 import {
   mdiAlertCircleOutline,
+  mdiArrowExpandAll,
+  mdiCameraOutline,
   mdiClose,
+  mdiClosedCaption,
+  mdiClosedCaptionOutline,
+  mdiContentCut,
+  mdiPictureInPictureBottomRight,
+  mdiRecordRec,
+  mdiStop,
   mdiCog,
   mdiDownload,
   mdiEqualizer,
@@ -11,6 +19,7 @@ import {
   mdiFullscreen,
   mdiFullscreenExit,
   mdiLoading,
+  mdiMovieSearchOutline,
   mdiPause,
   mdiPlay,
   mdiSkipNext,
@@ -24,15 +33,33 @@ import Hls from 'hls.js'
 import { QUALITIES } from '../../composables/useDownloads'
 import { useEqualizer } from '../../composables/useEqualizer'
 import { fmtTime } from '../../lib/format'
+import { frameOfVideo } from '../../lib/frames'
 import { loadString, save } from '../../lib/storage'
+import { cueAt, parseSubtitles, trackLabel } from '../../lib/subtitles'
+import { useRecordings } from '../../composables/useRecordings'
 
 // View.vue mounts a new player for every video, so `source` is read once here.
 const props = defineProps({
   // { title, video, audio, ladder: [{ height, url, hasAudio }], ladderAudio, live }
   // live: a TV channel — no seek bar, no download, an HLS stream whatever its URL looks like
-  source: { type: Object, required: true }
+  // also: startAt (seconds to start from), poster, subtitles [{ lang, url, ext, auto }],
+  // referrer / userAgent (a TV channel's)
+  source: { type: Object, required: true },
+  // in the floating always-on-top window
+  floating: Boolean
 })
-const emit = defineEmits(['close', 'next', 'prev', 'download', 'playing', 'progress'])
+const emit = defineEmits([
+  'close',
+  'next',
+  'prev',
+  'download',
+  'playing',
+  'progress',
+  'find-movie',
+  'stream-state',
+  'float',
+  'back'
+])
 
 const videoEl = ref(null)
 const audioEl = ref(null)
@@ -172,6 +199,16 @@ function attachSource() {
 
   if ((!isHlsUrl(url.src) && !live) || !Hls.isSupported()) {
     v.src = url.src
+    if (props.source.startAt > 0) {
+      v.addEventListener(
+        'loadedmetadata',
+        () => {
+          v.currentTime = props.source.startAt
+          syncAudio(true)
+        },
+        { once: true }
+      )
+    }
     v.play().catch(() => {})
     return
   }
@@ -195,14 +232,17 @@ function attachSource() {
     abrBandWidthUpFactor: 0.65,
     maxBufferLength: 30,
     maxMaxBufferLength: 60,
-    backBufferLength: 30,
+    // live: five minutes of what was shown stay, so the broadcast can be paused and rewound
+    backBufferLength: live ? 300 : 30,
+    startPosition: !live && props.source.startAt > 0 ? props.source.startAt : -1,
     abrEwmaFastVoD: 2,
     abrEwmaSlowVoD: 5,
     abrEwmaFastLive: 2,
     abrEwmaSlowLive: 5,
     // live: stay a few segments behind the edge so a slow link has room to catch up
     liveSyncDurationCount: 4,
-    liveMaxLatencyDurationCount: 14,
+    // a paused broadcast is not pulled back to the edge on its own: "В эфир" does that
+    liveMaxLatencyDurationCount: live ? Infinity : 14,
     manifestLoadPolicy: policy(15000, 30000, 3, 4),
     playlistLoadPolicy: policy(15000, 30000, 4, 5),
     fragLoadPolicy: policy(20000, 240000, 4, 6)
@@ -286,6 +326,7 @@ function attachSource() {
       console.warn('hls fatal error', data.type, data.details)
       destroyHls()
       isBuffering.value = false
+      emit('stream-state', false)
       errorMsg.value = live
         ? 'Канал не отвечает или недоступен в вашем регионе'
         : 'Не удалось воспроизвести поток: ' + (data.details || 'HLS error')
@@ -430,11 +471,29 @@ function onVideoProgress(e) {
 }
 
 let endReported = false
+// a channel counts as working once the picture actually moves, not on the first "play"
+let liveStarted = false
+// A channel that shows nothing for a long while is said so (instead of an endless
+// spinner) and marked as not working; it keeps loading in case it is just slow.
+const SLOW_START = 'Канал долго не отвечает. Можно подождать или включить следующий.'
+let startTimer = 0
 function onTimeUpdate(e) {
   const v = e.target
+  if (live && !liveStarted && v.currentTime > 0.5) {
+    liveStarted = true
+    clearTimeout(startTimer)
+    if (errorMsg.value === SLOW_START) errorMsg.value = ''
+    emit('stream-state', true)
+  }
   time.value = v.currentTime
   duration.value = v.duration
+  if (live && v.seekable?.length) {
+    liveStart.value = v.seekable.start(0)
+    liveEnd.value = v.seekable.end(v.seekable.length - 1)
+    liveLatency.value = Number.isFinite(hls?.targetLatency) ? hls.targetLatency : 0
+  }
   emit('progress', time.value, duration.value)
+  updatePositionState(v)
   syncAudio(false)
   updateBuffered(v)
   if (!endReported && Number.isFinite(v.duration) && v.currentTime >= v.duration - 0.4) {
@@ -460,24 +519,50 @@ function togglePlay() {
  *  Seek bar with a hover preview frame (progressive streams only)
  * ------------------------------------------------------------------ */
 const hoverPct = ref(-1)
-const playedPct = computed(() => (duration.value ? (time.value / duration.value) * 100 : 0))
+
+// Live TV: the part of the broadcast that can be rewound (the server's window plus what
+// stays buffered here). The seek bar shows it when it is long enough.
+const liveStart = ref(0)
+const liveEnd = ref(0)
+// "live" playback normally stays a few segments behind the very edge (room for a slow
+// connection): only a delay beyond that counts as being behind
+const liveLatency = ref(0)
+const canRewind = computed(() => live && liveEnd.value - liveStart.value > 20)
+const behindLive = computed(() =>
+  live ? Math.max(0, liveEnd.value - time.value - liveLatency.value) : 0
+)
+const atLive = computed(() => behindLive.value < 10)
+const seekRange = () => (live ? [liveStart.value, liveEnd.value] : [0, duration.value || 0])
+
+const playedPct = computed(() => {
+  const [from, to] = seekRange()
+  return to > from ? Math.min(100, ((time.value - from) / (to - from)) * 100) : 0
+})
+
+function goLive() {
+  const v = videoEl.value
+  if (!v) return
+  v.currentTime = hls?.liveSyncPosition || Math.max(liveStart.value, liveEnd.value - 6)
+  v.play().catch(() => {})
+}
 
 function onSeekPointer(e) {
   const bar = e.currentTarget
   const rect = bar.getBoundingClientRect()
   const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width))
-  const position = ratio * duration.value
+  const [from, to] = seekRange()
+  const position = from + ratio * (to - from)
   const preview = previewEl.value
 
   if (e.type === 'click') {
     const v = videoEl.value
-    if (v && duration.value) {
+    if (v && to > from) {
       v.currentTime = position
       syncAudio(true)
     }
   } else if (e.type === 'mousemove') {
     hoverPct.value = ratio * 100
-    if (preview && !hlsActive.value && url.src) {
+    if (preview && !hlsActive.value && url.src && !live) {
       preview.style.display = 'block'
       preview.style.left = Math.min(rect.width - 80, Math.max(80, ratio * rect.width)) + 'px'
       try {
@@ -506,8 +591,9 @@ function pokeControls() {
   }, 2600)
 }
 
-const mini = ref(loadString('size-mode') === '1')
+const mini = ref(!props.floating && loadString('size-mode') === '1')
 function toggleMini() {
+  if (props.floating) return
   mini.value = !mini.value
   save('size-mode', mini.value ? '1' : '0')
 }
@@ -517,31 +603,375 @@ function onDownloadChange(e) {
   e.target.selectedIndex = 0
 }
 
+/* ------------------------------------------------------------------ *
+ *  A short message over the video (screenshot saved, clip saved...)
+ * ------------------------------------------------------------------ */
+const notice = ref(null) // { text, file }
+let noticeTimer = 0
+const showFile = (file) => window.api.showInFolder(file)
+function notify(text, file = '') {
+  notice.value = { text, file }
+  clearTimeout(noticeTimer)
+  noticeTimer = setTimeout(() => (notice.value = null), 6000)
+}
+const errText = (e) =>
+  String(e?.message || e).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')
+
+/* ------------------------------------------------------------------ *
+ *  Speed
+ * ------------------------------------------------------------------ */
+const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2]
+const speed = ref(1)
+function setSpeed(value) {
+  speed.value = value
+  if (videoEl.value) videoEl.value.playbackRate = value
+  syncAudio(true)
+}
+
+function seekBy(seconds) {
+  const v = videoEl.value
+  if (!v) return
+  const [from, to] = seekRange()
+  v.currentTime = Math.min(Math.max(from, v.currentTime + seconds), to || v.currentTime + seconds)
+  syncAudio(true)
+}
+
+/* ------------------------------------------------------------------ *
+ *  Screenshot: the frame on screen, full size, into Pictures\Media Player
+ * ------------------------------------------------------------------ */
+async function screenshot() {
+  try {
+    const bytes = await frameOfVideo(videoEl.value, true)
+    notify('Скриншот сохранён', await window.api.saveCapture(bytes, props.source.title))
+  } catch (e) {
+    notify('Скриншот не получился: ' + errText(e))
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ *  A clip: MP4 or GIF of a few seconds from here (live: of what comes next)
+ * ------------------------------------------------------------------ */
+const clipOpen = ref(false)
+const clipLength = ref(10)
+const clipFormat = ref('mp4')
+const clipBusy = ref(false)
+// 'quick': N seconds from here; 'range': trim from a start mark to an end mark
+const clipMode = ref('quick')
+const trimStart = ref(null)
+const trimEnd = ref(null)
+const trimLength = computed(() =>
+  trimStart.value != null && trimEnd.value != null ? trimEnd.value - trimStart.value : 0
+)
+const trimLimit = computed(() => (clipFormat.value === 'gif' ? 30 : 1200))
+const trimError = computed(() => {
+  if (clipMode.value !== 'range') return ''
+  if (trimStart.value == null || trimEnd.value == null) return 'Отметь начало и конец'
+  if (trimLength.value < 1) return 'Конец должен быть позже начала'
+  if (trimLength.value > trimLimit.value) {
+    return clipFormat.value === 'gif' ? 'GIF — не длиннее 30 секунд' : 'Не длиннее 20 минут'
+  }
+  return ''
+})
+// the marks are shown on the seek bar while the panel is open
+const pctOf = (t) => {
+  const [from, to] = seekRange()
+  return to > from ? Math.min(100, Math.max(0, ((t - from) / (to - from)) * 100)) : 0
+}
+function markTrim(which) {
+  const t = videoEl.value?.currentTime || 0
+  if (which === 'start') {
+    trimStart.value = t
+    if (trimEnd.value != null && trimEnd.value <= t) trimEnd.value = null
+  } else {
+    trimEnd.value = t
+    if (trimStart.value != null && trimStart.value >= t) trimStart.value = null
+  }
+}
+function previewTrim() {
+  const v = videoEl.value
+  if (!v || trimStart.value == null) return
+  v.currentTime = trimStart.value
+  v.play().catch(() => {})
+}
+async function saveClip() {
+  if (trimError.value) return
+  const range = clipMode.value === 'range' && !live
+  const start = range ? trimStart.value : live ? 0 : time.value
+  const length = range ? trimLength.value : clipLength.value
+  clipBusy.value = true
+  clipOpen.value = false
+  notify(
+    (live
+      ? `Записываю ${length} с эфира…`
+      : `Сохраняю ${fmtTime(start)}–${fmtTime(start + length)}…`) + ' Ход — внизу слева'
+  )
+  try {
+    const file = await window.api.saveClip({
+      video: url.src,
+      audio: url.audio,
+      start,
+      duration: length,
+      format: clipFormat.value,
+      title: props.source.title,
+      live,
+      referrer: props.source.referrer || '',
+      userAgent: props.source.userAgent || ''
+    })
+    const done = { gif: 'GIF сохранён', mp3: 'Звук сохранён в «Музыка»' }
+    notify(done[clipFormat.value] || 'Фрагмент сохранён', file)
+  } catch (e) {
+    notify('Фрагмент не сохранился: ' + errText(e))
+  } finally {
+    clipBusy.value = false
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ *  Subtitles (with YouTube's machine translation into Russian)
+ * ------------------------------------------------------------------ */
+const subTracks = (props.source.subtitles || []).map((t) => ({ ...t, label: trackLabel(t) }))
+const subsOpen = ref(false)
+const subsLang = ref('')
+const cues = ref([])
+const subText = computed(() => (cues.value.length ? cueAt(cues.value, time.value) : ''))
+async function selectSubs(track) {
+  subsOpen.value = false
+  subsLang.value = track?.lang || ''
+  save('subs-lang', subsLang.value)
+  cues.value = []
+  if (!track) return
+  try {
+    cues.value = parseSubtitles(await window.api.subtitles(track.url), track.ext)
+    if (!cues.value.length) notify('В этих субтитрах нет текста')
+  } catch (e) {
+    notify('Субтитры не загрузились: ' + errText(e))
+  }
+}
+// the language picked last time is turned on again when the video has it
+function restoreSubs() {
+  const wanted = loadString('subs-lang')
+  const track = wanted && subTracks.find((t) => t.lang === wanted)
+  if (track) selectSubs(track)
+}
+
+/* ------------------------------------------------------------------ *
+ *  Recording a TV broadcast (runs in the main process, see extras.js)
+ * ------------------------------------------------------------------ */
+const { recordings, start: startRec, stop: stopRec } = useRecordings()
+const recording = computed(() =>
+  recordings.value.find((r) => r.url === url.src && r.state === 'recording')
+)
+const now = ref(Date.now())
+let clock = 0
+watch(
+  recording,
+  (r) => {
+    clearInterval(clock)
+    if (r) clock = setInterval(() => (now.value = Date.now()), 1000)
+  },
+  { immediate: true }
+)
+const recTime = computed(() =>
+  recording.value ? fmtTime((now.value - recording.value.startedAt) / 1000) : ''
+)
+async function toggleRecording() {
+  try {
+    if (recording.value) {
+      await stopRec(recording.value.id)
+      notify('Запись остановлена, сохраняю файл…')
+    } else {
+      await startRec({
+        url: url.src,
+        title: props.source.title,
+        referrer: props.source.referrer || '',
+        userAgent: props.source.userAgent || ''
+      })
+      notify('Идёт запись эфира. Файл появится в папке «Видео\\Media Player»')
+    }
+  } catch (e) {
+    notify('Запись не началась: ' + errText(e))
+  }
+}
+// the file of a finished recording can be opened from the message
+watch(
+  () => recordings.value.find((r) => r.url === url.src && r.state === 'done'),
+  (r, before) => {
+    if (r && r !== before) notify('Запись сохранена', r.file)
+  }
+)
+
+/* ------------------------------------------------------------------ *
+ *  TV guide: what is on now and what comes next
+ * ------------------------------------------------------------------ */
+const guide = ref([])
+const guideNow = ref(Date.now())
+let guideClock = 0
+async function loadGuide() {
+  if (!live || !props.source.epg) return
+  try {
+    guide.value = (await window.api.tvGuide({ ...props.source.epg })) || []
+  } catch (e) {
+    console.warn('tv guide:', errText(e))
+  }
+}
+const onAir = computed(
+  () => guide.value.find((p) => p.start <= guideNow.value && p.stop > guideNow.value) || null
+)
+const upNext = computed(
+  () => guide.value.find((p) => p.start >= (onAir.value?.stop ?? guideNow.value)) || null
+)
+const hhmm = (ms) => new Date(ms).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' })
+
+/* ------------------------------------------------------------------ *
+ *  Media keys and Windows' media overlay (title, cover, play/pause/next)
+ * ------------------------------------------------------------------ */
+const media = typeof navigator !== 'undefined' && 'mediaSession' in navigator
+const MEDIA_ACTIONS = [
+  'play',
+  'pause',
+  'previoustrack',
+  'nexttrack',
+  'seekbackward',
+  'seekforward',
+  'seekto'
+]
+function setupMediaSession() {
+  if (!media) return
+  navigator.mediaSession.metadata = new window.MediaMetadata({
+    title: props.source.title || 'Media Player',
+    artist: live ? 'ТВ в прямом эфире' : 'Media Player',
+    artwork: props.source.poster ? [{ src: props.source.poster, sizes: '480x360' }] : []
+  })
+  const handlers = {
+    play: () => !isPlay.value && togglePlay(),
+    pause: () => isPlay.value && togglePlay(),
+    previoustrack: () => emit('prev'),
+    nexttrack: () => emit('next'),
+    seekbackward: () => seekBy(-10),
+    seekforward: () => seekBy(10),
+    seekto: (d) => {
+      if (videoEl.value && Number.isFinite(d.seekTime)) videoEl.value.currentTime = d.seekTime
+    }
+  }
+  for (const action of MEDIA_ACTIONS) {
+    try {
+      navigator.mediaSession.setActionHandler(action, handlers[action])
+    } catch {
+      // not supported here
+    }
+  }
+}
+let positionAt = 0
+function updatePositionState(v) {
+  if (!media || live || !Number.isFinite(v.duration) || Date.now() - positionAt < 1000) return
+  positionAt = Date.now()
+  try {
+    navigator.mediaSession.setPositionState({
+      duration: v.duration,
+      position: Math.min(v.currentTime, v.duration),
+      playbackRate: v.playbackRate || 1
+    })
+  } catch {
+    // a moment where the numbers do not add up yet
+  }
+}
+watch(
+  isPlay,
+  (v) => {
+    if (media) navigator.mediaSession.playbackState = v ? 'playing' : 'paused'
+  },
+  { immediate: true }
+)
+
+/* ------------------------------------------------------------------ *
+ *  Keyboard: Space / K play-pause, ← → 5 s, J L 10 s, ↑ ↓ volume, M mute
+ * ------------------------------------------------------------------ */
+function onKey(e) {
+  const tag = document.activeElement?.tagName || ''
+  if (/^(INPUT|TEXTAREA|SELECT)$/.test(tag) || e.ctrlKey || e.metaKey || e.altKey) return
+  if (document.querySelector('.backdrop, .modal-backdrop')) return // a dialog is open
+  const key = e.key.toLowerCase()
+  const actions = {
+    ' ': togglePlay,
+    k: togglePlay,
+    arrowleft: () => seekBy(-5),
+    arrowright: () => seekBy(5),
+    j: () => seekBy(-10),
+    l: () => seekBy(10),
+    arrowup: () => setVolume(volume.value + 0.05),
+    arrowdown: () => setVolume(volume.value - 0.05),
+    m: toggleMute
+  }
+  if (!actions[key]) return
+  e.preventDefault()
+  actions[key]()
+  pokeControls()
+}
+function setVolume(v) {
+  volume.value = Math.min(1, Math.max(0, v))
+  muted.value = false
+  applyVolume()
+}
+
 onMounted(() => {
+  if (live) {
+    startTimer = setTimeout(() => {
+      if (liveStarted || errorMsg.value) return
+      errorMsg.value = SLOW_START
+      emit('stream-state', false)
+    }, 25000)
+  }
   attachSource()
   applyVolume()
   routeAudio(soundEl())
   startEq()
   pokeControls()
   syncAudio(true)
+  setupMediaSession()
+  restoreSubs()
+  loadGuide()
+  guideClock = setInterval(() => (guideNow.value = Date.now()), 30000)
+  window.addEventListener('keydown', onKey)
 })
 
 onBeforeUnmount(() => {
   clearTimeout(idleTimer)
+  clearTimeout(startTimer)
   clearTimeout(stallTimer)
   clearTimeout(capTimer)
+  clearTimeout(noticeTimer)
+  clearInterval(clock)
+  clearInterval(guideClock)
+  window.removeEventListener('keydown', onKey)
+  if (media) {
+    for (const action of MEDIA_ACTIONS) {
+      try {
+        navigator.mediaSession.setActionHandler(action, null)
+      } catch {
+        // not supported here
+      }
+    }
+    navigator.mediaSession.metadata = null
+  }
   destroyHls()
   audioEl.value?.pause()
   videoEl.value?.pause()
 })
 
-defineExpose({ togglePlay })
+// the picture on screen now (JPEG bytes), for "what film is this?"
+defineExpose({
+  togglePlay,
+  captureFrame: () => frameOfVideo(videoEl.value),
+  currentTime: () => videoEl.value?.currentTime || 0,
+  setVolume: (v) => setVolume(v),
+  volume: () => volume.value
+})
 </script>
 
 <template>
   <div
     class="player"
-    :class="{ mini, idle: !controlsShown && isPlay }"
+    :class="{ mini, floating, idle: !controlsShown && isPlay && !clipOpen && !subsOpen }"
     @mousemove="pokeControls"
     @mouseleave="controlsShown = !isPlay"
     @dblclick="toggleMini"
@@ -572,7 +1002,18 @@ defineExpose({ togglePlay })
       preload="auto"
     ></audio>
 
-    <canvas ref="eqCanvas" class="player-eq" :hidden="!eqEnabled || mini"></canvas>
+    <canvas ref="eqCanvas" class="player-eq" :hidden="!eqEnabled || mini || floating"></canvas>
+
+    <div v-if="subText" class="player-subs">
+      <span>{{ subText }}</span>
+    </div>
+
+    <transition name="notice">
+      <div v-if="notice" class="player-notice" @click.stop>
+        <span>{{ notice.text }}</span>
+        <button v-if="notice.file" @click.stop="showFile(notice.file)">Показать</button>
+      </div>
+    </transition>
 
     <div v-if="errorMsg" class="player-error">
       <svg-icon
@@ -614,9 +1055,152 @@ defineExpose({ togglePlay })
     <div class="player-scrim bottom"></div>
 
     <div class="player-top">
-      <span class="player-title" :title="source.title">{{ source.title }}</span>
+      <div class="player-heading">
+        <span class="player-title" :title="source.title">{{ source.title }}</span>
+        <div v-if="onAir" class="player-epg">
+          Сейчас: <b>{{ onAir.title }}</b> до {{ hhmm(onAir.stop) }}
+          <span v-if="upNext" class="dim"
+            >· Далее в {{ hhmm(upNext.start) }}: {{ upNext.title }}</span
+          >
+        </div>
+      </div>
       <div class="player-top-btns">
-        <button class="pbtn" :class="{ on: eqEnabled }" title="Эквалайзер" @click.stop="toggleEq">
+        <button
+          v-if="!floating"
+          class="pbtn"
+          title="Какой это фильм? (по кадру)"
+          @click.stop="emit('find-movie')"
+        >
+          <svg-icon
+            type="mdi"
+            width="20"
+            height="20"
+            fill="currentColor"
+            :path="mdiMovieSearchOutline"
+          />
+        </button>
+        <button v-if="!floating" class="pbtn" title="Скриншот кадра" @click.stop="screenshot">
+          <svg-icon
+            type="mdi"
+            width="20"
+            height="20"
+            fill="currentColor"
+            :path="mdiCameraOutline"
+          />
+        </button>
+        <div v-if="!floating" class="player-clip" @click.stop>
+          <button
+            class="pbtn"
+            :class="{ on: clipOpen }"
+            :disabled="clipBusy"
+            title="Обрезать и сохранить (MP4, GIF, MP3)"
+            @click.stop="clipOpen = !clipOpen"
+          >
+            <svg-icon type="mdi" width="20" height="20" fill="currentColor" :path="mdiContentCut" />
+          </button>
+          <div v-if="clipOpen" class="clip-panel">
+            <div class="q-title">{{ live ? 'Записать с эфира' : 'Обрезать и сохранить' }}</div>
+            <div v-if="!live" class="clip-tabs">
+              <button :class="{ active: clipMode === 'quick' }" @click.stop="clipMode = 'quick'">
+                С этого места
+              </button>
+              <button :class="{ active: clipMode === 'range' }" @click.stop="clipMode = 'range'">
+                Отрезок
+              </button>
+            </div>
+            <div v-if="clipMode === 'range' && !live" class="trim">
+              <div class="trim-row">
+                <span>Начало</span>
+                <b>{{ trimStart != null ? fmtTime(trimStart) : '—' }}</b>
+                <button class="clip-chip" @click.stop="markTrim('start')">Отсюда</button>
+              </div>
+              <div class="trim-row">
+                <span>Конец</span>
+                <b>{{ trimEnd != null ? fmtTime(trimEnd) : '—' }}</b>
+                <button class="clip-chip" @click.stop="markTrim('end')">Отсюда</button>
+              </div>
+              <div class="trim-info">
+                <template v-if="trimError">{{ trimError }}</template>
+                <template v-else>
+                  Длина {{ fmtTime(trimLength) }}
+                  <button class="link" @click.stop="previewTrim">▶ посмотреть</button>
+                </template>
+              </div>
+            </div>
+            <div v-else class="clip-row">
+              <button
+                v-for="n in [5, 10, 15, 30]"
+                :key="n"
+                class="clip-chip"
+                :class="{ active: clipLength === n }"
+                @click.stop="clipLength = n"
+              >
+                {{ n }} с
+              </button>
+            </div>
+            <div class="clip-row">
+              <button
+                class="clip-chip"
+                :class="{ active: clipFormat === 'mp4' }"
+                @click.stop="clipFormat = 'mp4'"
+              >
+                Видео MP4
+              </button>
+              <button
+                class="clip-chip"
+                :class="{ active: clipFormat === 'gif' }"
+                @click.stop="clipFormat = 'gif'"
+              >
+                GIF
+              </button>
+              <button
+                class="clip-chip"
+                :class="{ active: clipFormat === 'mp3' }"
+                @click.stop="clipFormat = 'mp3'"
+              >
+                Звук MP3
+              </button>
+            </div>
+            <button class="clip-save" :disabled="!!trimError" @click.stop="saveClip">
+              Сохранить
+            </button>
+          </div>
+        </div>
+        <button
+          v-if="!floating"
+          class="pbtn"
+          title="Плавающее окно поверх всех окон"
+          @click.stop="emit('float', videoEl?.currentTime || 0)"
+        >
+          <svg-icon
+            type="mdi"
+            width="20"
+            height="20"
+            fill="currentColor"
+            :path="mdiPictureInPictureBottomRight"
+          />
+        </button>
+        <button
+          v-else
+          class="pbtn"
+          title="Вернуть в приложение"
+          @click.stop="emit('back', videoEl?.currentTime || 0)"
+        >
+          <svg-icon
+            type="mdi"
+            width="20"
+            height="20"
+            fill="currentColor"
+            :path="mdiArrowExpandAll"
+          />
+        </button>
+        <button
+          v-if="!floating"
+          class="pbtn"
+          :class="{ on: eqEnabled }"
+          title="Эквалайзер"
+          @click.stop="toggleEq"
+        >
           <svg-icon
             type="mdi"
             width="20"
@@ -626,6 +1210,7 @@ defineExpose({ togglePlay })
           />
         </button>
         <button
+          v-if="!floating"
           class="pbtn"
           :title="mini ? 'Развернуть' : 'Свернуть в угол'"
           @click.stop="toggleMini"
@@ -646,7 +1231,7 @@ defineExpose({ togglePlay })
 
     <div class="player-bottom">
       <div
-        v-if="!live"
+        v-if="!live || canRewind"
         class="player-seek"
         @click.stop="onSeekPointer"
         @mousemove="onSeekPointer"
@@ -658,6 +1243,14 @@ defineExpose({ togglePlay })
             v-show="hoverPct >= 0"
             class="player-seek-hover"
             :style="{ width: hoverPct + '%' }"
+          ></div>
+          <div
+            v-if="clipOpen && clipMode === 'range' && trimStart != null"
+            class="player-seek-trim"
+            :style="{
+              left: pctOf(trimStart) + '%',
+              width: (trimEnd != null ? pctOf(trimEnd) - pctOf(trimStart) : 0.6) + '%'
+            }"
           ></div>
           <div class="player-seek-fill" :style="{ width: playedPct + '%' }"></div>
           <div class="player-seek-knob" :style="{ left: playedPct + '%' }"></div>
@@ -703,15 +1296,76 @@ defineExpose({ togglePlay })
           />
         </div>
 
-        <span v-if="live" class="player-live"><i></i>В ЭФИРЕ</span>
+        <template v-if="live">
+          <span v-if="atLive" class="player-live"><i></i>В ЭФИРЕ</span>
+          <button
+            v-else
+            class="player-live behind"
+            title="Вернуться в прямой эфир"
+            @click.stop="goLive"
+          >
+            −{{ fmtTime(behindLive) }} · В эфир
+          </button>
+          <button
+            v-if="!floating"
+            class="pbtn rec"
+            :class="{ on: recording }"
+            :title="recording ? 'Остановить запись' : 'Записать эфир в файл'"
+            @click.stop="toggleRecording"
+          >
+            <svg-icon
+              type="mdi"
+              width="22"
+              height="22"
+              fill="currentColor"
+              :path="recording ? mdiStop : mdiRecordRec"
+            />
+            <span v-if="recording" class="rec-time">{{ recTime }}</span>
+          </button>
+        </template>
         <span v-else class="player-time">
           {{ fmtTime(time) }} <span class="dim">/ {{ fmtTime(duration) }}</span>
         </span>
 
         <span class="player-spacer"></span>
 
-        <!-- quality, like YouTube's gear menu -->
-        <div v-if="qualityOptions.length" class="player-quality" @click.stop>
+        <!-- subtitles -->
+        <div v-if="subTracks.length" class="player-quality" @click.stop>
+          <button
+            class="pbtn"
+            :class="{ on: subsLang }"
+            title="Субтитры"
+            @click.stop="subsOpen = !subsOpen"
+          >
+            <svg-icon
+              type="mdi"
+              width="22"
+              height="22"
+              fill="currentColor"
+              :path="subsLang ? mdiClosedCaption : mdiClosedCaptionOutline"
+            />
+          </button>
+          <div v-if="subsOpen" class="q-menu">
+            <div class="q-title">Субтитры</div>
+            <button class="q-item" :class="{ active: !subsLang }" @click.stop="selectSubs(null)">
+              <span class="q-check">{{ !subsLang ? '✓' : '' }}</span>
+              <span class="q-label">Выключены</span>
+            </button>
+            <button
+              v-for="t in subTracks"
+              :key="t.lang + t.auto"
+              class="q-item"
+              :class="{ active: subsLang === t.lang }"
+              @click.stop="selectSubs(t)"
+            >
+              <span class="q-check">{{ subsLang === t.lang ? '✓' : '' }}</span>
+              <span class="q-label">{{ t.label }}</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- quality and speed, like YouTube's gear menu -->
+        <div v-if="qualityOptions.length || !live" class="player-quality" @click.stop>
           <button
             class="pbtn q-btn"
             title="Качество"
@@ -721,7 +1375,21 @@ defineExpose({ togglePlay })
             <span v-if="currentHeight >= 720" class="q-hd">HD</span>
           </button>
           <div v-if="qualityMenuOpen" class="q-menu">
-            <div class="q-title">Качество</div>
+            <template v-if="!live">
+              <div class="q-title">Скорость</div>
+              <div class="speed-row">
+                <button
+                  v-for="sp in SPEEDS"
+                  :key="sp"
+                  class="clip-chip"
+                  :class="{ active: speed === sp }"
+                  @click.stop="setSpeed(sp)"
+                >
+                  {{ sp === 1 ? 'Обычная' : sp + '×' }}
+                </button>
+              </div>
+            </template>
+            <div v-if="qualityOptions.length" class="q-title">Качество</div>
             <button
               v-for="opt in qualityOptions"
               :key="opt.value"
@@ -736,7 +1404,7 @@ defineExpose({ togglePlay })
           </div>
         </div>
 
-        <div v-if="!live" class="player-dl">
+        <div v-if="!live && !floating" class="player-dl">
           <svg-icon type="mdi" width="18" height="18" fill="currentColor" :path="mdiDownload" />
           <select @click.stop @change="onDownloadChange">
             <option value="" hidden>скачать</option>
@@ -744,7 +1412,7 @@ defineExpose({ togglePlay })
           </select>
         </div>
 
-        <button class="pbtn" title="Размер" @click.stop="toggleMini">
+        <button v-if="!floating" class="pbtn" title="Размер" @click.stop="toggleMini">
           <svg-icon
             type="mdi"
             width="22"
@@ -759,6 +1427,302 @@ defineExpose({ togglePlay })
 </template>
 
 <style scoped>
+.clip-tabs {
+  display: flex;
+  gap: 4px;
+  margin: 8px 0 4px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.clip-tabs button {
+  flex: 1;
+  height: 26px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.75);
+  font: 600 12px/1 var(--font-sans);
+  cursor: pointer;
+}
+
+.clip-tabs button.active {
+  background: #fff;
+  color: #0b0c10;
+}
+
+.trim {
+  margin: 8px 0 4px;
+}
+
+.trim-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  color: rgba(255, 255, 255, 0.7);
+  font-size: 12px;
+}
+
+.trim-row span {
+  width: 52px;
+}
+
+.trim-row b {
+  flex: 1;
+  color: #fff;
+  font: 600 13px/1 var(--font-mono);
+}
+
+.trim-info {
+  margin-top: 2px;
+  color: rgba(255, 255, 255, 0.6);
+  font-size: 12px;
+}
+
+.trim-info .link {
+  margin-left: 6px;
+  border: none;
+  background: none;
+  color: var(--accent-text);
+  font: 600 12px/1 var(--font-sans);
+  cursor: pointer;
+}
+
+.clip-save:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.player-seek-trim {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  z-index: 1;
+  min-width: 3px;
+  border-radius: 3px;
+  background: rgba(255, 200, 60, 0.55);
+  box-shadow: 0 0 0 1px rgba(255, 200, 60, 0.9);
+  pointer-events: none;
+}
+
+.player-heading {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.player-epg {
+  overflow: hidden;
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+  white-space: nowrap;
+}
+
+.player-epg b {
+  font-weight: 600;
+}
+
+.player-epg .dim {
+  opacity: 0.7;
+}
+
+.player.mini .player-epg,
+.player.floating .player-epg {
+  display: none;
+}
+
+.player-subs {
+  position: absolute;
+  right: 0;
+  bottom: 96px;
+  left: 0;
+  z-index: 6;
+  display: flex;
+  justify-content: center;
+  padding: 0 8%;
+  pointer-events: none;
+  transition: bottom 0.25s ease;
+}
+
+.player.idle .player-subs {
+  bottom: 40px;
+}
+
+.player-subs span {
+  padding: 4px 12px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #fff;
+  font-size: clamp(14px, 2.2vw, 26px);
+  line-height: 1.35;
+  text-align: center;
+  white-space: pre-line;
+}
+
+.player.mini .player-subs,
+.player.floating .player-subs {
+  bottom: 52px;
+}
+
+.player.mini .player-subs span,
+.player.floating .player-subs span {
+  font-size: 13px;
+}
+
+.player-notice {
+  position: absolute;
+  top: 64px;
+  left: 50%;
+  z-index: 9;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 80%;
+  padding: 9px 10px 9px 16px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  background: rgba(14, 15, 20, 0.88);
+  backdrop-filter: blur(10px);
+  color: #fff;
+  font-size: 13px;
+  transform: translateX(-50%);
+}
+
+.player-notice button {
+  padding: 4px 12px;
+  border: none;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font: 600 12px/1.4 var(--font-sans);
+  cursor: pointer;
+}
+
+.notice-enter-active,
+.notice-leave-active {
+  transition:
+    opacity 0.2s ease,
+    transform 0.2s ease;
+}
+
+.notice-enter-from,
+.notice-leave-to {
+  opacity: 0;
+  transform: translate(-50%, -6px);
+}
+
+.player-clip {
+  position: relative;
+}
+
+.clip-panel {
+  position: absolute;
+  top: 44px;
+  right: 0;
+  z-index: 20;
+  width: 250px;
+  padding: 6px 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: var(--r-md);
+  background: rgba(20, 22, 28, 0.95);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.6);
+}
+
+.clip-row,
+.speed-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0 4px;
+}
+
+.speed-row {
+  margin: 4px 10px 8px;
+}
+
+.clip-chip {
+  padding: 5px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  background: transparent;
+  color: #fff;
+  font: 500 12px/1.2 var(--font-sans);
+  cursor: pointer;
+}
+
+.clip-chip.active {
+  border-color: transparent;
+  background: var(--accent);
+}
+
+.clip-save {
+  width: 100%;
+  height: 34px;
+  margin-top: 8px;
+  border: none;
+  border-radius: 999px;
+  background: #fff;
+  color: #0b0c10;
+  font: 600 13px/1 var(--font-sans);
+  cursor: pointer;
+}
+
+.player-live.behind {
+  border: none;
+  background: var(--accent);
+  color: #fff;
+  font-family: var(--font-sans);
+  cursor: pointer;
+}
+
+.pbtn.rec {
+  gap: 6px;
+  margin-left: 6px;
+}
+
+.pbtn.rec.on {
+  background: rgba(255, 77, 94, 0.22);
+  color: #ff6b7d;
+}
+
+.rec-time {
+  font: 600 12px/1 var(--font-mono);
+}
+
+/* the floating window: the top bar moves the window */
+.player.floating .player-top {
+  -webkit-app-region: drag;
+  padding: 8px 10px;
+}
+
+.player.floating .player-top button {
+  -webkit-app-region: no-drag;
+}
+
+.player.floating .player-title {
+  font-size: 12px;
+}
+
+.player.floating .player-bottom {
+  padding: 2px 10px 8px;
+}
+
+.player.floating .pbtn.play {
+  width: 36px;
+  height: 36px;
+}
+
+.player.floating .player-vol-range {
+  display: none;
+}
+
 .player {
   position: fixed;
   inset: 0;

@@ -1,6 +1,10 @@
 <script setup>
 import { onMounted } from 'vue'
 import View from './components/main/View.vue'
+import PipView from './components/PipView.vue'
+
+// the same page serves the floating player window (opened with #pip)
+const isPip = location.hash === '#pip'
 import electronIconUrl from './assets/electron.svg'
 
 // On Windows/Linux the title bar and taskbar show Electron's own generic icon
@@ -28,5 +32,6 @@ onMounted(() => {
 })
 </script>
 <template>
-  <View />
+  <PipView v-if="isPip" />
+  <View v-else />
 </template>

@@ -1,5 +1,5 @@
 import { computed, reactive, ref, watch } from 'vue'
-import { loadJSON, save } from '../lib/storage'
+import { loadJSON, loadString, save } from '../lib/storage'
 
 // Live TV: every channel of every country (loaded by the main process), the
 // current filters and the favourites. One shared state, like the other composables.
@@ -254,7 +254,8 @@ const categories = computed(() => {
   }))
 })
 
-const list = computed(() => {
+// What the filters match, before hiding the channels that do not answer.
+const matched = computed(() => {
   const q = query.value.trim().toLowerCase()
   return inCountry.value.filter((ch) => {
     if (category.value === 'fav') {
@@ -266,9 +267,88 @@ const list = computed(() => {
   })
 })
 
+/* ------------------------------------------------------------------ *
+ *  Which channels work right now. The channels on screen are checked in the
+ *  background (the main process asks each for its playlist); a channel that the
+ *  player could not start is marked too. By default the dead ones are hidden.
+ * ------------------------------------------------------------------ */
+const health = reactive({}) // channel id -> 'ok' | 'dead' | 'slow' (did not answer in time)
+const onlyWorking = ref(loadString('tvOnlyWorking', '1') !== '0')
+watch(onlyWorking, (v) => save('tvOnlyWorking', v ? '1' : '0'))
+const checking = ref(false)
+
+// a few at a time: many checks at once would choke a slow connection by themselves
+const BATCH = 12 // checks running at once
+const PROBE_LIMIT = 600 // a search over every country can match thousands
+let probeRun = 0
+
+async function probe(items) {
+  const run = ++probeRun
+  const todo = items.filter((ch) => health[ch.id] === undefined).slice(0, PROBE_LIMIT)
+  if (!todo.length) return
+  checking.value = true
+  // a queue, not batches: a slow channel holds up only its own place
+  let next = 0
+  const worker = async () => {
+    while (run === probeRun && next < todo.length) {
+      const ch = todo[next++]
+      if (health[ch.id] !== undefined) continue
+      try {
+        const [verdict] = await window.api.tvProbe([
+          { url: ch.url, referrer: ch.referrer, userAgent: ch.userAgent }
+        ])
+        if (health[ch.id] === undefined) health[ch.id] = verdict || 'slow'
+      } catch (e) {
+        console.warn('tv probe failed:', e)
+      }
+    }
+  }
+  try {
+    await Promise.all(Array.from({ length: BATCH }, worker))
+  } finally {
+    if (run === probeRun) checking.value = false
+  }
+}
+
+// what the player found out beats the check
+function markHealth(id, ok) {
+  health[id] = ok ? 'ok' : 'dead'
+}
+
+// only the channels known to be dead are hidden; slow and unchecked ones stay
+const list = computed(() =>
+  onlyWorking.value ? matched.value.filter((ch) => health[ch.id] !== 'dead') : matched.value
+)
+
+// "works 87 of 524, 300 checked" for the toolbar
+const healthStats = computed(() => {
+  let ok = 0
+  let dead = 0
+  let checked = 0
+  for (const ch of matched.value) {
+    if (health[ch.id] === undefined) continue
+    checked++
+    if (health[ch.id] === 'ok') ok++
+    else if (health[ch.id] === 'dead') dead++
+  }
+  return { ok, dead, slow: checked - ok - dead, checked, total: matched.value.length }
+})
+
 // With nothing chosen the start page is the list of countries, not 13 000 channels.
 const showCountries = computed(
   () => country.value === 'all' && category.value === 'all' && !query.value.trim()
+)
+
+// check whatever list is on screen (a short pause first, while the user is typing)
+let probeTimer = 0
+watch(
+  matched,
+  (items) => {
+    clearTimeout(probeTimer)
+    if (showCountries.value) return
+    probeTimer = setTimeout(() => probe(items), 400)
+  },
+  { immediate: true }
 )
 
 // Only the first part of a long list is drawn; scrolling to the end draws more.
@@ -319,6 +399,12 @@ export function useTv() {
     countryByName,
     categories,
     list,
+    matched,
+    health,
+    healthStats,
+    checking,
+    onlyWorking,
+    markHealth,
     visible,
     hasMore,
     showCountries,

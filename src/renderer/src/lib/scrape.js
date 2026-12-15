@@ -177,8 +177,21 @@ function buildScrapeScript(site, opts) {
 }
 
 // opts.append: load the next page of the current results (scroll the webview).
+// VK is searched without a token through the main process (see src/main/vk.js), whatever
+// an older saved setting of the VK source says; the next page continues from `offset`.
+const vkPaging = { query: '', offset: 0 }
+async function searchVk(query, append) {
+  if (!append || vkPaging.query !== query) vkPaging.offset = 0
+  vkPaging.query = query
+  const found = await window.api.vkSearch(query, vkPaging.offset)
+  vkPaging.offset += found.length
+  return found
+}
+
 export async function scrapeSite(webview, site, query, opts) {
   const cfg = site.search || {}
+
+  if (site.id === 'vk' || cfg.mode === 'vk') return await searchVk(query, !!opts?.append)
 
   if (cfg.mode === 'api') {
     if (opts && opts.append) return [] // API mode: single page for now

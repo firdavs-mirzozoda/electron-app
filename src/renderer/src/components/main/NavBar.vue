@@ -4,9 +4,11 @@ import SvgIcon from '@jamescoyle/vue-icon'
 import {
   mdiClose,
   mdiCogOutline,
+  mdiLink,
   mdiLoading,
   mdiMagnify,
   mdiMicrophone,
+  mdiMovieSearchOutline,
   mdiPlayBoxOutline,
   mdiTelevisionClassic,
   mdiWeatherNight,
@@ -19,14 +21,30 @@ import {
 import { useSearchHistory } from '../../composables/useSearchHistory'
 import { useSites } from '../../composables/useSites'
 
-defineProps({
+const props = defineProps({
   dark: Boolean,
   shazamState: { type: String, default: 'idle' }
 })
 const query = defineModel('query', { type: String, default: '' })
 // 'video' (search the sources) or 'tv' (live channels of every country)
 const mode = defineModel('mode', { type: String, default: 'video' })
-const emit = defineEmits(['search', 'shazam', 'settings', 'toggle-theme'])
+const emit = defineEmits(['search', 'shazam', 'song-link', 'movie', 'settings', 'toggle-theme'])
+
+// The mic button offers two ways to find a song: what the computer plays now, or the
+// music of a video behind a link. While listening, a click finishes early as before.
+const micMenu = ref(false)
+const micWrap = ref(null)
+function onMic() {
+  if (props.shazamState !== 'idle') emit('shazam')
+  else micMenu.value = !micMenu.value
+}
+function micChoice(what) {
+  micMenu.value = false
+  emit(what)
+}
+function closeMicMenu(e) {
+  if (micMenu.value && !micWrap.value?.contains(e.target)) micMenu.value = false
+}
 
 const { sites, activeSiteId } = useSites()
 const { history, removeFromHistory } = useSearchHistory()
@@ -83,6 +101,7 @@ const isMaximized = ref(false)
 const { minimize, maximize, close } = window.api
 onMounted(() => {
   window.addEventListener('keydown', onHotkey)
+  window.addEventListener('mousedown', closeMicMenu)
   window.api
     .isMaximized()
     .then((v) => {
@@ -93,7 +112,10 @@ onMounted(() => {
     isMaximized.value = !!v
   })
 })
-onBeforeUnmount(() => window.removeEventListener('keydown', onHotkey))
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onHotkey)
+  window.removeEventListener('mousedown', closeMicMenu)
+})
 </script>
 
 <template>
@@ -144,21 +166,51 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onHotkey))
 
       <div class="actions">
         <button
-          class="icon-btn shazam-btn"
-          :class="{ listening: shazamState === 'listening', busy: shazamState === 'recognizing' }"
-          :title="SHAZAM_TITLES[shazamState]"
-          @click="emit('shazam')"
+          class="icon-btn"
+          title="Какой это фильм? Найду по кадру, ссылке или файлу"
+          @click="emit('movie')"
         >
-          <svg-icon
-            v-if="shazamState === 'recognizing'"
-            type="mdi"
-            width="20"
-            height="20"
-            class="spin"
-            :path="mdiLoading"
-          />
-          <svg-icon v-else type="mdi" width="20" height="20" :path="mdiMicrophone" />
+          <svg-icon type="mdi" width="20" height="20" :path="mdiMovieSearchOutline" />
         </button>
+        <div ref="micWrap" class="mic-wrap">
+          <button
+            class="icon-btn shazam-btn"
+            :class="{
+              listening: shazamState === 'listening',
+              busy: shazamState === 'recognizing',
+              open: micMenu
+            }"
+            :title="SHAZAM_TITLES[shazamState]"
+            @click="onMic"
+          >
+            <svg-icon
+              v-if="shazamState === 'recognizing'"
+              type="mdi"
+              width="20"
+              height="20"
+              class="spin"
+              :path="mdiLoading"
+            />
+            <svg-icon v-else type="mdi" width="20" height="20" :path="mdiMicrophone" />
+          </button>
+          <div v-if="micMenu" class="mic-menu">
+            <div class="mic-title">Какая это песня?</div>
+            <button @click="micChoice('shazam')">
+              <svg-icon type="mdi" width="18" height="18" :path="mdiMicrophone" />
+              <span>
+                <strong>Что сейчас играет</strong>
+                <small>Звук компьютера или микрофон</small>
+              </span>
+            </button>
+            <button @click="micChoice('song-link')">
+              <svg-icon type="mdi" width="18" height="18" :path="mdiLink" />
+              <span>
+                <strong>По ссылке или из файла</strong>
+                <small>Музыка из видео или аудиофайла</small>
+              </span>
+            </button>
+          </div>
+        </div>
         <button class="icon-btn" title="Источники" @click="emit('settings')">
           <svg-icon type="mdi" width="20" height="20" :path="mdiCogOutline" />
         </button>
@@ -434,6 +486,75 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onHotkey))
   display: flex;
   align-items: center;
   gap: 2px;
+}
+
+.mic-wrap {
+  position: relative;
+}
+
+.shazam-btn.open {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.mic-menu {
+  position: absolute;
+  top: 44px;
+  right: -6px;
+  z-index: 30;
+  width: 290px;
+  padding: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-pop);
+  animation: pop 0.14s var(--ease);
+}
+
+.mic-title {
+  padding: 8px 10px 6px;
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.mic-menu button {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+  padding: 10px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.mic-menu button:hover {
+  background: var(--surface-2);
+}
+
+.mic-menu button svg {
+  flex: none;
+  margin-top: 1px;
+  color: var(--accent-text);
+}
+
+.mic-menu strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.mic-menu small {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-3);
+  font-size: 12px;
 }
 
 .shazam-btn.listening {

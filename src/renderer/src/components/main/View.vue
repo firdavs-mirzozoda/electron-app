@@ -1,22 +1,39 @@
 <script setup>
-import { computed, onMounted, reactive, ref, watch, watchEffect } from 'vue'
+import { computed, onMounted, reactive, ref, shallowRef, watch, watchEffect } from 'vue'
 import SvgIcon from '@jamescoyle/vue-icon'
-import { mdiHistory, mdiLoading, mdiMicrophone, mdiMovieSearchOutline } from '@mdi/js'
+import {
+  mdiArrowExpandAll,
+  mdiHistory,
+  mdiLoading,
+  mdiMicrophone,
+  mdiMovieSearchOutline,
+  mdiPictureInPictureBottomRight,
+  mdiStop
+} from '@mdi/js'
 import DownloadProgress from './DownloadProgress.vue'
+import SaveJobs from './SaveJobs.vue'
+import LibraryRow from './LibraryRow.vue'
+import MovieFinder from './MovieFinder.vue'
+import SongFinder from './SongFinder.vue'
 import NavBar from './NavBar.vue'
 import SiteSettings from './SiteSettings.vue'
 import TvView from './TvView.vue'
 import VideoGrid from './VideoGrid.vue'
 import VideoPlayer from './VideoPlayer.vue'
 import { useDownloads } from '../../composables/useDownloads'
+import { useLibrary } from '../../composables/useLibrary'
+import { useRecordings } from '../../composables/useRecordings'
 import { useSearchHistory } from '../../composables/useSearchHistory'
 import { useShazam } from '../../composables/useShazam'
 import { useSites } from '../../composables/useSites'
 import { useTv } from '../../composables/useTv'
+import { fmtTime } from '../../lib/format'
 import { loadString, save } from '../../lib/storage'
 import { scrapeSite } from '../../lib/scrape'
 
-const { activeSite } = useSites()
+const { activeSite, activeSiteId, sites } = useSites()
+const lib = useLibrary()
+const { recordings, stop: stopRec, forget: forgetRec } = useRecordings()
 const { history, addToHistory } = useSearchHistory()
 const { pending, download } = useDownloads()
 const tv = useTv()
@@ -33,6 +50,23 @@ const mode = ref(loadString('mode', 'video') === 'tv' ? 'tv' : 'video')
 watch(mode, (m) => save('mode', m))
 
 const showSettings = ref(false)
+
+// "What film is this?": the dialog, and whether it should take the player's frame at once
+const movie = reactive({ open: false, auto: false })
+// "which song is in this video" by a link
+const songOpen = ref(false)
+function openMovie(auto = false) {
+  movie.auto = auto
+  movie.open = true
+}
+
+function searchFilm(text) {
+  movie.open = false
+  songOpen.value = false
+  mode.value = 'video'
+  query.value = text
+  search(text)
+}
 const searching = ref(false) // a search is running: skeleton cards
 const loading = ref(false) // a video is being opened: blocking overlay
 
@@ -138,7 +172,16 @@ const playerRef = ref(null)
 const current = ref(null)
 const playback = reactive({ playing: false, time: 0, duration: 0 })
 
+let progressSavedAt = 0
+function rememberProgress(force = false) {
+  const cur = current.value
+  if (!cur || cur.item.tv || (!force && Date.now() - progressSavedAt < 5000)) return
+  progressSavedAt = Date.now()
+  lib.saveProgress(cur.item, siteIdOf(cur.item), playback.time, playback.duration)
+}
+
 function closePlayer() {
+  rememberProgress(true)
   if (current.value?.item.tv) window.api.tvSession(null)
   current.value = null
   playback.playing = false
@@ -146,13 +189,17 @@ function closePlayer() {
   playback.duration = 0
 }
 
+// the source a video came from (a saved one remembers it), for its yt-dlp format
+const siteOf = (item) => sites.value.find((s) => s.id === item?.siteId) || activeSite.value
+const siteIdOf = (item) => item?.siteId || activeSiteId.value
+
 async function openVideo(item) {
   if (!item || !item.id) return
   closePlayer()
   loading.value = true
   let source
   try {
-    source = await window.api.play(item.id, activeSite.value?.ytdlpFormat)
+    source = await window.api.play(item.id, siteOf(item)?.ytdlpFormat)
   } catch (e) {
     source = {
       success: false,
@@ -171,10 +218,16 @@ async function openVideo(item) {
   // menu switches seamlessly. Otherwise: the selected URLs + progressive ladder.
   const video = source.master || source.video
   console.info('[stream]', source.master ? 'HLS' : 'progressive', video)
+  // a link sent from the phone has no title of its own until yt-dlp gives one
+  const title = item.title && item.title !== item.id ? item.title : source.title || item.id
   current.value = {
-    item,
+    item: { ...item, title, siteId: siteIdOf(item) },
     source: {
-      title: item.title || '',
+      title,
+      poster: item.img || '',
+      subtitles: source.subtitles || [],
+      // where it was left off last time
+      startAt: lib.progressOf(item.id)?.time || 0,
       video,
       audio: source.master ? '' : source.audio || '',
       ladder: source.master ? [] : source.ladder || [],
@@ -189,7 +242,19 @@ async function openChannel(ch) {
   await window.api.tvSession({ referrer: ch.referrer, userAgent: ch.userAgent })
   current.value = {
     item: { ...ch, tv: true },
-    source: { title: ch.name, video: ch.url, audio: '', ladder: [], ladderAudio: '', live: true }
+    source: {
+      title: ch.name,
+      video: ch.url,
+      audio: '',
+      ladder: [],
+      ladderAudio: '',
+      live: true,
+      poster: ch.logo || '',
+      referrer: ch.referrer || '',
+      userAgent: ch.userAgent || '',
+      // where to look for "now / next": the playlist's guide or the country's
+      epg: { url: ch.epgUrl || '', code: ch.code || '', tvgId: ch.tvgId || '', name: ch.name }
+    }
   }
 }
 
@@ -220,9 +285,87 @@ function playRelative(step) {
 function onProgress(time, duration) {
   playback.time = time
   playback.duration = duration
+  rememberProgress()
 }
 
+// "next": the queue first, then the next result (or channel)
+function playNext() {
+  const queued = current.value?.item.tv ? null : lib.dequeue()
+  if (queued) openVideo(queued)
+  else playRelative(1)
+}
+
+/* ------------------------------------------------------------------ *
+ *  The floating window: the video moves into it and continues there;
+ *  "back" (or closing it) brings the moment back here.
+ * ------------------------------------------------------------------ */
+const floating = shallowRef(null) // { item, source } playing in the floating window
+
+async function floatPlayer(time) {
+  const cur = current.value
+  if (!cur) return
+  rememberProgress(true)
+  floating.value = cur
+  // the TV session stays: the floating window plays the same channel with the same headers
+  current.value = null
+  playback.playing = false
+  await window.api.pipOpen({
+    source: JSON.parse(JSON.stringify({ ...cur.source, startAt: cur.source.live ? 0 : time }))
+  })
+}
+
+function onPipClosed({ time, back }) {
+  const f = floating.value
+  floating.value = null
+  if (!f) return
+  if (back) {
+    current.value = { item: f.item, source: { ...f.source, startAt: f.source.live ? 0 : time } }
+  } else if (f.item.tv) {
+    window.api.tvSession(null)
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ *  The phone remote (Settings -> "Связь с телефоном")
+ * ------------------------------------------------------------------ */
+function onRemoteCommand({ cmd, url }) {
+  const player = playerRef.value
+  if (cmd === 'toggle') player?.togglePlay()
+  else if (cmd === 'next') playNext()
+  else if (cmd === 'prev') playRelative(-1)
+  else if (cmd === 'vol-up') player?.setVolume(player.volume() + 0.1)
+  else if (cmd === 'vol-down') player?.setVolume(player.volume() - 0.1)
+  else if (cmd === 'open' && url) {
+    mode.value = 'video'
+    openVideo({ id: url, title: '', img: '' })
+  }
+}
+watchEffect(() => {
+  const cur = current.value
+  window.api.remoteState({
+    title: cur?.source.title || '',
+    // a video's page (a TV stream would not open in a phone's browser)
+    link: cur && !cur.item.tv && /^https?:/.test(cur.item.id) ? cur.item.id : '',
+    playing: playback.playing,
+    live: !!cur?.item.tv
+  })
+})
+
+/* ------------------------------------------------------------------ *
+ *  Recordings of TV broadcasts: a small status in the corner
+ * ------------------------------------------------------------------ */
+const now = ref(Date.now())
+setInterval(() => (now.value = Date.now()), 1000)
+const shownRecordings = recordings
+const hasLibrary = computed(
+  () => lib.progress.value.length + lib.queue.value.length + lib.later.value.length > 0
+)
+const showFile = (file) => window.api.showInFolder(file)
+const pipBackNow = () => window.api.pipBack({})
+
 onMounted(() => {
+  window.api.onPipClosed(onPipClosed)
+  window.api.onRemoteCommand(onRemoteCommand)
   // Keep the hidden scraping webview zoomed out so many result cards fit the
   // viewport at once (lazy-rendered lists only populate what's near the fold).
   scraperEl.value?.addEventListener('dom-ready', () => {
@@ -239,7 +382,9 @@ onMounted(() => {
       :dark="dark"
       :shazam-state="shazamState"
       @search="onNavSearch"
+      @movie="openMovie(false)"
       @shazam="toggleShazam"
+      @song-link="songOpen = true"
       @settings="showSettings = true"
       @toggle-theme="dark = !dark"
     />
@@ -254,43 +399,77 @@ onMounted(() => {
       />
 
       <!-- start screen -->
-      <section v-else-if="!videos.length && !searching" class="empty">
-        <div class="empty-icon">
-          <svg-icon type="mdi" width="34" height="34" :path="mdiMovieSearchOutline" />
-        </div>
-        <h1>Найди, что посмотреть</h1>
-        <p>
-          Ищи видео в выбранном источнике. Качество переключается прямо во время просмотра, а любой
-          ролик можно скачать.
-        </p>
+      <template v-else-if="!videos.length && !searching">
+        <section class="empty" :class="{ compact: hasLibrary }">
+          <div class="empty-icon">
+            <svg-icon type="mdi" width="34" height="34" :path="mdiMovieSearchOutline" />
+          </div>
+          <h1>Найди, что посмотреть</h1>
+          <p>
+            Ищи видео в выбранном источнике. Качество переключается прямо во время просмотра, а
+            любой ролик можно скачать.
+          </p>
 
-        <div class="tips">
-          <div class="tip">
-            <kbd>Ctrl K</kbd>
-            <span>перейти к поиску</span>
+          <div class="tips">
+            <div class="tip">
+              <kbd>Ctrl K</kbd>
+              <span>перейти к поиску</span>
+            </div>
+            <div class="tip">
+              <svg-icon type="mdi" width="18" height="18" :path="mdiMicrophone" />
+              <span>узнать песню, которая играет</span>
+            </div>
+            <div class="tip">
+              <kbd>2× клик</kbd>
+              <span>свернуть плеер в угол</span>
+            </div>
           </div>
-          <div class="tip">
-            <svg-icon type="mdi" width="18" height="18" :path="mdiMicrophone" />
-            <span>узнать песню, которая играет</span>
-          </div>
-          <div class="tip">
-            <kbd>2× клик</kbd>
-            <span>свернуть плеер в угол</span>
-          </div>
-        </div>
 
-        <div v-if="recent.length" class="recent">
-          <div class="recent-title">
-            <svg-icon type="mdi" width="14" height="14" :path="mdiHistory" />
-            Недавние запросы
+          <div v-if="recent.length" class="recent">
+            <div class="recent-title">
+              <svg-icon type="mdi" width="14" height="14" :path="mdiHistory" />
+              Недавние запросы
+            </div>
+            <div class="recent-list">
+              <button
+                v-for="r in recent"
+                :key="r"
+                class="recent-chip"
+                @click="searchFromHistory(r)"
+              >
+                {{ r }}
+              </button>
+            </div>
           </div>
-          <div class="recent-list">
-            <button v-for="r in recent" :key="r" class="recent-chip" @click="searchFromHistory(r)">
-              {{ r }}
-            </button>
-          </div>
+        </section>
+
+        <div class="library">
+          <LibraryRow
+            v-if="lib.progress.value.length"
+            title="Продолжить просмотр"
+            :items="lib.progress.value"
+            with-progress
+            @open="openVideo"
+            @remove="(it) => lib.forgetProgress(it.id)"
+          />
+          <LibraryRow
+            v-if="lib.queue.value.length"
+            title="Очередь"
+            :items="lib.queue.value"
+            action="Очистить"
+            @open="(it) => (lib.removeFromQueue(it.id), openVideo(it))"
+            @remove="(it) => lib.removeFromQueue(it.id)"
+            @action="lib.clearQueue()"
+          />
+          <LibraryRow
+            v-if="lib.later.value.length"
+            title="Смотреть позже"
+            :items="lib.later.value"
+            @open="openVideo"
+            @remove="(it) => lib.toggleLater(it)"
+          />
         </div>
-      </section>
+      </template>
 
       <template v-else>
         <div class="results-head">
@@ -335,12 +514,44 @@ onMounted(() => {
     ref="playerRef"
     :source="current.source"
     @close="closePlayer"
-    @next="playRelative(1)"
+    @next="playNext"
     @prev="playRelative(-1)"
+    @float="floatPlayer"
     @download="(quality) => download(current.item, quality)"
+    @find-movie="openMovie(true)"
+    @stream-state="(ok) => current?.item.tv && tv.markHealth(current.item.id, ok)"
     @playing="(v) => (playback.playing = v)"
     @progress="onProgress"
   />
+
+  <!-- the video moved into the floating window -->
+  <div v-if="floating" class="floating-note">
+    <svg-icon type="mdi" width="18" height="18" :path="mdiPictureInPictureBottomRight" />
+    <span class="fn-title">{{ floating.source.title }}</span>
+    <button title="Вернуть в приложение" @click="pipBackNow">
+      <svg-icon type="mdi" width="16" height="16" :path="mdiArrowExpandAll" /> Вернуть
+    </button>
+  </div>
+
+  <!-- TV recordings -->
+  <div v-if="shownRecordings.length" class="recs">
+    <div v-for="r in shownRecordings" :key="r.id" class="rec" :class="r.state">
+      <i v-if="r.state === 'recording'" class="dot"></i>
+      <span class="rec-title">{{ r.title }}</span>
+      <template v-if="r.state === 'recording'">
+        <span class="rec-time">{{ fmtTime((now - r.startedAt) / 1000) }}</span>
+        <button title="Остановить запись" @click="stopRec(r.id)">
+          <svg-icon type="mdi" width="16" height="16" :path="mdiStop" />
+        </button>
+      </template>
+      <span v-else-if="r.state === 'saving'" class="rec-note">сохраняю…</span>
+      <template v-else>
+        <span class="rec-note">{{ r.state === 'failed' ? 'не записалось' : 'сохранено' }}</span>
+        <button v-if="r.state === 'done'" @click="showFile(r.file)">Показать</button>
+        <button title="Убрать" @click="forgetRec(r.id)">✕</button>
+      </template>
+    </div>
+  </div>
 
   <transition name="fade">
     <div v-if="loading" class="loading-overlay">
@@ -355,7 +566,20 @@ onMounted(() => {
     <div v-if="shazamToast" class="toast">{{ shazamToast }}</div>
   </transition>
 
+  <SaveJobs />
+
   <DownloadProgress v-if="pending.active" :title="pending.title" :percent="pending.percent" />
+
+  <MovieFinder
+    v-if="movie.open"
+    :grab-frame="current ? () => playerRef?.captureFrame() : null"
+    :live="!!current?.item.tv"
+    :auto="movie.auto"
+    @close="movie.open = false"
+    @search="searchFilm"
+  />
+
+  <SongFinder v-if="songOpen" @close="songOpen = false" @search="searchFilm" />
 
   <SiteSettings v-if="showSettings" :test-search="testSearch" @close="showSettings = false" />
 </template>
@@ -368,6 +592,113 @@ onMounted(() => {
     radial-gradient(1100px 420px at 50% -120px, rgba(var(--accent-rgb), 0.1), transparent 70%),
     var(--bg);
   color: var(--text);
+}
+
+.library {
+  max-width: 1200px;
+  margin: 18px auto 0;
+}
+
+.empty.compact {
+  padding-top: 4vh;
+}
+
+.floating-note {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 1700;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 420px;
+  padding: 10px 10px 10px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-pop);
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.fn-title {
+  overflow: hidden;
+  color: var(--text);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.floating-note button,
+.rec button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: none;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font: 600 12px/1.3 var(--font-sans);
+  cursor: pointer;
+}
+
+.recs {
+  position: fixed;
+  top: 132px;
+  right: 20px;
+  z-index: 1800;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rec {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 380px;
+  padding: 8px 8px 8px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  box-shadow: var(--shadow-pop);
+  font-size: 13px;
+}
+
+.rec .dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #ff4d5e;
+  animation: rec-blink 1.2s ease-in-out infinite;
+}
+
+@keyframes rec-blink {
+  50% {
+    opacity: 0.3;
+  }
+}
+
+.rec-title {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.rec-time {
+  color: var(--text-2);
+  font: 500 12px/1 var(--font-mono);
+}
+
+.rec-note {
+  color: var(--text-3);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.rec.recording button {
+  background: #e5484d;
 }
 
 .scraper {
@@ -630,13 +961,13 @@ onMounted(() => {
   padding: 11px 20px;
   overflow: hidden;
   border: 1px solid var(--border-strong);
-  border-radius: 999px;
+  border-radius: 18px;
   background: var(--surface);
   box-shadow: var(--shadow-pop);
   color: var(--text);
   font-size: 14px;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  line-height: 1.4;
+  text-align: center;
   transform: translateX(-50%);
   pointer-events: none;
 }

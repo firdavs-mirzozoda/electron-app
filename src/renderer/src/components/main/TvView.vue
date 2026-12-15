@@ -114,6 +114,35 @@ const chips = computed(() => [
           {{ c.label }}
         </button>
       </div>
+
+      <!-- how many of these channels answer right now -->
+      <div v-if="tv.status.value === 'ready' && !tv.showCountries.value" class="health">
+        <span class="health-text">
+          <svg-icon
+            v-if="tv.checking.value"
+            type="mdi"
+            class="spin"
+            width="14"
+            height="14"
+            :path="mdiLoading"
+          />
+          <template v-if="tv.healthStats.value.checked">
+            Работают {{ tv.healthStats.value.ok }}
+            <template v-if="tv.healthStats.value.slow">
+              · отвечают медленно {{ tv.healthStats.value.slow }}
+            </template>
+            · не работают {{ tv.healthStats.value.dead }}
+            <template v-if="tv.healthStats.value.checked < tv.healthStats.value.total">
+              · проверяю остальные
+            </template>
+          </template>
+          <template v-else-if="tv.checking.value">Проверяю, какие каналы работают…</template>
+        </span>
+        <label class="only-working" title="Скрыть каналы, которые точно не работают">
+          <input v-model="tv.onlyWorking.value" type="checkbox" />
+          Скрыть нерабочие
+        </label>
+      </div>
     </div>
 
     <!-- a playlist of the user's own is its own download -->
@@ -205,7 +234,7 @@ const chips = computed(() => [
             v-for="(ch, i) in tv.visible.value"
             :key="ch.id"
             class="channel"
-            :class="{ current: ch.id === currentId }"
+            :class="{ current: ch.id === currentId, dead: tv.health[ch.id] === 'dead' }"
             :style="{ '--i': Math.min(i, 14) }"
             @click="emit('select', ch)"
           >
@@ -225,7 +254,13 @@ const chips = computed(() => [
                 <span class="bars" :class="{ paused: !playing }"><i></i><i></i><i></i></span>
                 Смотришь
               </span>
-              <span v-else class="badge live"><i></i>LIVE</span>
+              <span v-else-if="tv.health[ch.id] === 'dead'" class="badge off">Не работает</span>
+              <span v-else-if="tv.health[ch.id] === 'slow'" class="badge slow">
+                <i></i>Медленно
+              </span>
+              <span v-else class="badge live" :class="{ unknown: tv.health[ch.id] === undefined }">
+                <i></i>LIVE
+              </span>
 
               <span v-if="ch.quality" class="quality">{{ ch.quality }}</span>
 
@@ -581,6 +616,72 @@ const chips = computed(() => [
   to {
     box-shadow: 0 0 0 7px rgba(255, 77, 94, 0);
   }
+}
+
+.badge.live.unknown i {
+  background: #9aa1b1;
+  box-shadow: none;
+  animation: none;
+}
+
+.badge.slow {
+  background: rgba(10, 11, 14, 0.78);
+  color: #ffd27a;
+  letter-spacing: 0.02em;
+}
+
+.badge.slow i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #ffb020;
+}
+
+.badge.off {
+  background: rgba(10, 11, 14, 0.78);
+  color: #c9ced8;
+  letter-spacing: 0.02em;
+}
+
+.channel.dead {
+  opacity: 0.5;
+}
+
+.channel.dead:hover {
+  opacity: 0.85;
+}
+
+.health {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 14px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.health-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.only-working {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-2);
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.only-working input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 
 .badge.now {

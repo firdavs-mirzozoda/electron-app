@@ -96,7 +96,12 @@ export function useShazam(onTrack) {
       }
     } catch (err) {
       console.error('shazam failed:', err)
-      showToast('Ошибка распознавания: ' + String(err?.message || err), 6000)
+      // Electron puts "Error invoking remote method ..." in front of the real message
+      const msg = String(err?.message || err).replace(
+        /^Error invoking remote method '[^']+':\s*(Error:\s*)?/,
+        ''
+      )
+      showToast(/^Shazam/.test(msg) ? msg : 'Ошибка распознавания: ' + msg, 9000)
     } finally {
       state.value = 'idle'
     }

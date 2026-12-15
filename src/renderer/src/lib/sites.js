@@ -49,31 +49,20 @@ const RUTUBE_SITE = {
   scrape: {}
 }
 
-// VK search needs a login, so it goes through the official API with the user's
-// own access_token (vk.com/dev → Standalone app → Implicit Flow, scope=video),
-// pasted in this site's settings or set as RENDERER_VITE_VK_TOKEN in .env.
+// VK is searched the way vk.com's own page does it, without a login or a token
+// (src/main/vk.js); playback goes through yt-dlp like the other sources.
 const VK_SITE = {
   id: 'vk',
   name: 'VK Видео',
   homeUrl: 'https://vkvideo.ru',
   zoom: 0.25,
-  token: import.meta.env.RENDERER_VITE_VK_TOKEN || '',
+  token: '',
   // Prefer VK's plain progressive muxed mp4 ladder (url1080..url360) — a single
   // file that plays directly, no HLS / split-audio. VK caps 1080p at a low
   // bitrate (~0.8 Mbps), so that is as sharp as VK stores it.
   ytdlpFormat: 'url1080/url720/url480/url360/b[height<=1080]/b',
-  search: {
-    mode: 'api',
-    apiUrl: 'https://api.vk.com/method/video.search?q={q}&count=40&v=5.199&access_token={token}',
-    resultsPath: 'response.items',
-    // VK API has no ready video URL — build the canonical one from the parts.
-    map: {
-      idTemplate: 'https://vkvideo.ru/video{owner_id}_{id}',
-      title: 'title',
-      img: 'image.0.url',
-      duration: 'duration'
-    }
-  },
+  // searched without a token, like vk.com's own page (see lib/scrape.js and src/main/vk.js)
+  search: { mode: 'vk' },
   scrape: {}
 }
 
@@ -123,6 +112,7 @@ export function slugify(s) {
 // Returns an error message, or '' when the config can be saved.
 export function validateSite(d) {
   if (!d.name.trim() || !d.homeUrl.trim()) return 'Заполни: Название и URL сайта'
+  if (d.search.mode === 'vk') return ''
   if (d.search.mode === 'api') {
     const m = d.search.map || {}
     if (

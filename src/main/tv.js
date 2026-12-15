@@ -208,6 +208,10 @@ export async function loadPlaylist(url) {
   }
   const text = await download(url)
   if (!/#EXTM3U|#EXTINF/i.test(text)) throw new Error('Это не M3U-плейлист')
+  // the TV guide the playlist comes with, if any (the first of a comma-separated list)
+  const epgUrl = (/#EXTM3U[^\n]*?(?:url-tvg|x-tvg-url)="([^"]+)"/i.exec(text)?.[1] || '')
+    .split(',')[0]
+    .trim()
   const channels = []
   const seen = new Set()
   for (const it of parseM3u(text)) {
@@ -226,9 +230,78 @@ export async function loadPlaylist(url) {
       logo: it.attrs['tvg-logo'] || '',
       categories: group ? [group] : [],
       referrer: it.referrer || it.attrs['http-referrer'] || '',
-      userAgent: it.userAgent || it.attrs['http-user-agent'] || ''
+      userAgent: it.userAgent || it.attrs['http-user-agent'] || '',
+      tvgId: it.attrs['tvg-id'] || '',
+      epgUrl
     })
   }
   if (!channels.length) throw new Error('В плейлисте нет каналов')
   return channels
+}
+
+// Free channels come and go: a good part of any list does not answer at a given moment.
+// A channel counts as working when its playlist answers with real HLS and the first
+// piece of video in it can be fetched too (servers often give the playlist to anyone but
+// refuse the video itself, e.g. outside their country). At most three small requests.
+// The verdict is 'ok', 'dead' (the server said no, or is gone) or 'slow' (no answer in
+// time): on a slow connection a slow channel may well play, so it is not hidden.
+// Verdicts are remembered for a while.
+const PROBE_TTL = 30 * 60 * 1000
+const PROBE_TIME = 25000
+const probeCache = new Map() // url -> { verdict, time }
+
+// the start of a response: playlists are small, a video piece only needs to begin
+async function readStart(url, headers, signal, limit) {
+  const res = await net.fetch(url, { headers, signal })
+  if (!res.ok || !res.body) return null
+  const reader = res.body.getReader()
+  const chunks = []
+  let size = 0
+  while (size < limit) {
+    const { value, done } = await reader.read()
+    if (done) break
+    chunks.push(value)
+    size += value.length
+  }
+  reader.cancel().catch(() => {})
+  return { url: res.url || url, bytes: Buffer.concat(chunks.map((c) => Buffer.from(c))) }
+}
+
+// the first URI line of a playlist, made absolute
+const firstUri = (text, base) => {
+  const line = text.split(/\r?\n/).find((l) => l.trim() && !l.startsWith('#'))
+  return line ? new URL(line.trim(), base).href : null
+}
+
+async function probeOne(item, userAgent) {
+  const known = probeCache.get(item.url)
+  if (known && Date.now() - known.time < PROBE_TTL) return known.verdict
+  let verdict = 'dead'
+  try {
+    const headers = { 'User-Agent': item.userAgent || userAgent }
+    if (item.referrer) headers.Referer = item.referrer
+    const signal = AbortSignal.timeout(PROBE_TIME)
+
+    let page = await readStart(item.url, headers, signal, 64 * 1024)
+    let text = page ? page.bytes.toString('utf8') : ''
+    if (/#EXT-X-STREAM-INF/i.test(text)) {
+      // a master playlist: one of its qualities
+      const variant = firstUri(text.split(/#EXT-X-STREAM-INF[^\n]*\n/i)[1] || '', page.url)
+      page = variant ? await readStart(variant, headers, signal, 64 * 1024) : null
+      text = page ? page.bytes.toString('utf8') : ''
+    }
+    if (/#EXT(M3U|INF)/i.test(text)) {
+      const piece = firstUri(text, page.url)
+      if (piece && (await readStart(piece, headers, signal, 2048))?.bytes.length) verdict = 'ok'
+    }
+  } catch (e) {
+    if (/timeout|aborted|ERR_TIMED_OUT/i.test(String(e?.message || e))) verdict = 'slow'
+  }
+  probeCache.set(item.url, { verdict, time: Date.now() })
+  return verdict
+}
+
+// items: [{ url, referrer, userAgent }] -> ['ok' | 'dead' | 'slow'] in the same order
+export function probeStreams(items, userAgent) {
+  return Promise.all((items || []).slice(0, 48).map((it) => probeOne(it, userAgent)))
 }

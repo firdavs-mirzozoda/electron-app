@@ -15,6 +15,30 @@ const emit = defineEmits(['close'])
 const { sites, isBuiltin, canRemoveSite, saveSite, removeSite } = useSites()
 const tv = useTv()
 
+// "Связь с телефоном": a remote page on the home network, opened by the QR code
+const phone = ref(null) // { url, qr } while it is on
+const phoneBusy = ref(false)
+const phoneError = ref('')
+async function togglePhone() {
+  phoneError.value = ''
+  phoneBusy.value = true
+  try {
+    if (phone.value) {
+      await window.api.remoteStop()
+      phone.value = null
+    } else {
+      phone.value = await window.api.remoteStart()
+    }
+  } catch (e) {
+    phoneError.value = String(e?.message || e).replace(
+      /^Error invoking remote method '[^']+':\s*(Error:\s*)?/,
+      ''
+    )
+  } finally {
+    phoneBusy.value = false
+  }
+}
+
 // M3U playlists of the user's own for the TV section
 const plUrl = ref('')
 const plName = ref('')
@@ -135,6 +159,35 @@ async function testSite() {
         <button class="btn primary" @click="openAddSite">
           <svg-icon type="mdi" width="18" height="18" :path="mdiPlus" /> Добавить сайт
         </button>
+        <div class="phone">
+          <div class="pl-head">
+            <strong>Связь с телефоном</strong>
+            <span>
+              Телефон в той же Wi-Fi сети становится пультом: что играет, пауза, следующее,
+              громкость, открыть ссылку на компьютере или досмотреть видео на телефоне.
+            </span>
+          </div>
+          <div v-if="phone" class="phone-on">
+            <img :src="phone.qr" alt="QR-код" />
+            <div>
+              <p>Наведи камеру телефона на код или открой адрес:</p>
+              <code>{{ phone.url }}</code>
+              <p class="phone-hint">
+                Если Windows спросит про доступ к сети, разреши для частных сетей.
+              </p>
+            </div>
+          </div>
+          <button
+            class="btn"
+            :class="{ primary: !phone }"
+            :disabled="phoneBusy"
+            @click="togglePhone"
+          >
+            {{ phone ? 'Выключить' : 'Включить' }}
+          </button>
+          <p v-if="phoneError" class="pl-error">{{ phoneError }}</p>
+        </div>
+
         <div class="playlists">
           <div class="pl-head">
             <strong>Свои плейлисты ТВ</strong>
@@ -175,119 +228,127 @@ async function testSite() {
           URL сайта <input v-model="editing.homeUrl" placeholder="https://rutube.ru" required />
         </label>
 
-        <fieldset>
-          <legend>Поиск</legend>
-          <label class="row">
-            <span>Способ</span>
-            <select v-model="editing.search.mode">
-              <option value="api">JSON API (надёжнее)</option>
-              <option value="url">по URL страницы</option>
-              <option value="form">через поле ввода</option>
-            </select>
-          </label>
-          <label v-if="editing.search.mode === 'url'">
-            URL поиска (с <code>{q}</code>)
-            <input
-              v-model="editing.search.urlTemplate"
-              placeholder="https://site.com/search?q={q}"
-            />
-          </label>
-          <template v-else-if="editing.search.mode === 'form'">
-            <label>
-              Селектор поля ввода
-              <input v-model="editing.search.inputSelector" placeholder='input[name="search"]' />
+        <p v-if="editing.search.mode === 'vk'" class="hint compact">
+          VK ищется без ключа, так же как на самом сайте vk.com: настраивать поиск не нужно.
+        </p>
+        <template v-else>
+          <fieldset>
+            <legend>Поиск</legend>
+            <label class="row">
+              <span>Способ</span>
+              <select v-model="editing.search.mode">
+                <option value="api">JSON API (надёжнее)</option>
+                <option value="url">по URL страницы</option>
+                <option value="form">через поле ввода</option>
+              </select>
             </label>
-            <label>
-              Селектор кнопки поиска (необязательно)
-              <input v-model="editing.search.submitSelector" placeholder='button[type="submit"]' />
+            <label v-if="editing.search.mode === 'url'">
+              URL поиска (с <code>{q}</code>)
+              <input
+                v-model="editing.search.urlTemplate"
+                placeholder="https://site.com/search?q={q}"
+              />
             </label>
-          </template>
-        </fieldset>
+            <template v-else-if="editing.search.mode === 'form'">
+              <label>
+                Селектор поля ввода
+                <input v-model="editing.search.inputSelector" placeholder='input[name="search"]' />
+              </label>
+              <label>
+                Селектор кнопки поиска (необязательно)
+                <input
+                  v-model="editing.search.submitSelector"
+                  placeholder='button[type="submit"]'
+                />
+              </label>
+            </template>
+          </fieldset>
 
-        <fieldset v-if="editing.search.mode === 'api'">
-          <legend>Поля ответа API</legend>
-          <label>
-            URL API (с <code>{q}</code>, ключ — <code>{token}</code>)
-            <input
-              v-model="editing.search.apiUrl"
-              placeholder="https://rutube.ru/api/search/video/?query={q}&format=json"
-            />
-          </label>
-          <label v-if="editing.search.apiUrl.includes('{token}')">
-            Токен доступа
-            <input v-model="editing.token" type="password" placeholder="access_token" />
-          </label>
-          <label>
-            Путь к массиву результатов
-            <input v-model="editing.search.resultsPath" placeholder="results  (или data.items)" />
-          </label>
-          <label class="row">
-            <span>id (поле-ссылка)</span>
-            <input v-model="editing.search.map.id" placeholder="video_url" />
-          </label>
-          <label class="row">
-            <span>id-шаблон</span>
-            <input
-              v-model="editing.search.map.idTemplate"
-              placeholder="https://site/video{owner_id}_{id}"
-            />
-          </label>
-          <label class="row">
-            <span>заголовок</span>
-            <input v-model="editing.search.map.title" placeholder="title" />
-          </label>
-          <label class="row">
-            <span>превью</span>
-            <input
-              v-model="editing.search.map.img"
-              placeholder="thumbnail_url  (или image.0.url)"
-            />
-          </label>
-          <label class="row">
-            <span>длительность</span>
-            <input v-model="editing.search.map.duration" placeholder="duration (сек)" />
-          </label>
-          <p class="hint compact">Заполни либо «id», либо «id-шаблон» ({поля} из ответа API).</p>
-        </fieldset>
-
-        <fieldset v-else>
-          <legend>Разбор результатов (DOM)</legend>
-          <label>
-            Селектор карточки
-            <input v-model="editing.scrape.cardSelector" placeholder='[class*="video-card"]' />
-          </label>
-          <label class="row">
-            <span>Ссылка</span>
-            <input v-model="editing.scrape.linkSelector" placeholder="a" />
-            <input v-model="editing.scrape.linkAttr" class="narrow" placeholder="href" />
-          </label>
-          <label>
-            Селектор заголовка
-            <input v-model="editing.scrape.titleSelector" placeholder='[class*="title"]' />
-          </label>
-          <label class="row">
-            <span>Превью</span>
-            <input v-model="editing.scrape.thumbSelector" placeholder="img" />
-            <input v-model="editing.scrape.thumbAttr" class="narrow" placeholder="src" />
-          </label>
-          <label>
-            Селектор длительности
-            <input v-model="editing.scrape.durationSelector" placeholder='[class*="time"]' />
-          </label>
-          <label class="row">
-            <span>Мин. результатов</span>
-            <input
-              v-model.number="editing.scrape.minResults"
-              class="narrow"
-              type="number"
-              min="1"
-              max="40"
-            />
-            <label class="chk">
-              <input v-model="editing.scrape.scrollToLoad" type="checkbox" /> подгружать скроллом
+          <fieldset v-if="editing.search.mode === 'api'">
+            <legend>Поля ответа API</legend>
+            <label>
+              URL API (с <code>{q}</code>, ключ — <code>{token}</code>)
+              <input
+                v-model="editing.search.apiUrl"
+                placeholder="https://rutube.ru/api/search/video/?query={q}&format=json"
+              />
             </label>
-          </label>
-        </fieldset>
+            <label v-if="editing.search.apiUrl.includes('{token}')">
+              Токен доступа
+              <input v-model="editing.token" type="password" placeholder="access_token" />
+            </label>
+            <label>
+              Путь к массиву результатов
+              <input v-model="editing.search.resultsPath" placeholder="results  (или data.items)" />
+            </label>
+            <label class="row">
+              <span>id (поле-ссылка)</span>
+              <input v-model="editing.search.map.id" placeholder="video_url" />
+            </label>
+            <label class="row">
+              <span>id-шаблон</span>
+              <input
+                v-model="editing.search.map.idTemplate"
+                placeholder="https://site/video{owner_id}_{id}"
+              />
+            </label>
+            <label class="row">
+              <span>заголовок</span>
+              <input v-model="editing.search.map.title" placeholder="title" />
+            </label>
+            <label class="row">
+              <span>превью</span>
+              <input
+                v-model="editing.search.map.img"
+                placeholder="thumbnail_url  (или image.0.url)"
+              />
+            </label>
+            <label class="row">
+              <span>длительность</span>
+              <input v-model="editing.search.map.duration" placeholder="duration (сек)" />
+            </label>
+            <p class="hint compact">Заполни либо «id», либо «id-шаблон» ({поля} из ответа API).</p>
+          </fieldset>
+
+          <fieldset v-else>
+            <legend>Разбор результатов (DOM)</legend>
+            <label>
+              Селектор карточки
+              <input v-model="editing.scrape.cardSelector" placeholder='[class*="video-card"]' />
+            </label>
+            <label class="row">
+              <span>Ссылка</span>
+              <input v-model="editing.scrape.linkSelector" placeholder="a" />
+              <input v-model="editing.scrape.linkAttr" class="narrow" placeholder="href" />
+            </label>
+            <label>
+              Селектор заголовка
+              <input v-model="editing.scrape.titleSelector" placeholder='[class*="title"]' />
+            </label>
+            <label class="row">
+              <span>Превью</span>
+              <input v-model="editing.scrape.thumbSelector" placeholder="img" />
+              <input v-model="editing.scrape.thumbAttr" class="narrow" placeholder="src" />
+            </label>
+            <label>
+              Селектор длительности
+              <input v-model="editing.scrape.durationSelector" placeholder='[class*="time"]' />
+            </label>
+            <label class="row">
+              <span>Мин. результатов</span>
+              <input
+                v-model.number="editing.scrape.minResults"
+                class="narrow"
+                type="number"
+                min="1"
+                max="40"
+              />
+              <label class="chk">
+                <input v-model="editing.scrape.scrollToLoad" type="checkbox" /> подгружать скроллом
+              </label>
+            </label>
+          </fieldset>
+        </template>
 
         <label>
           Формат yt-dlp (необязательно)
@@ -448,6 +509,46 @@ async function testSite() {
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.phone {
+  margin-top: 18px;
+  padding: 14px 16px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.phone-on {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.phone-on img {
+  flex: none;
+  width: 150px;
+  height: 150px;
+  border-radius: 10px;
+  background: #fff;
+}
+
+.phone-on p {
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.phone-on code {
+  display: block;
+  margin: 8px 0;
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.phone-hint {
+  color: var(--text-3) !important;
+  font-size: 12px !important;
 }
 
 .playlists {
