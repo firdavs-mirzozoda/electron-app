@@ -31,7 +31,8 @@ import {
 } from '@mdi/js'
 import Hls from 'hls.js'
 import { QUALITIES } from '../../composables/useDownloads'
-import { useEqualizer } from '../../composables/useEqualizer'
+import { eq, useEqualizer } from '../../composables/useEqualizer'
+import EqPanel from './EqPanel.vue'
 import { fmtTime } from '../../lib/format'
 import { frameOfVideo } from '../../lib/frames'
 import { loadString, save } from '../../lib/storage'
@@ -78,13 +79,19 @@ const time = ref(0)
 const duration = ref(0)
 watch(isPlay, (v) => emit('playing', v), { immediate: true })
 
+// the visualizer stands on the progress bar (full width) and lights the playhead
 const {
-  enabled: eqEnabled,
-  toggle: toggleEq,
   start: startEq,
   route: routeAudio,
   resume: resumeAudio
-} = useEqualizer(eqCanvas, isPlay)
+} = useEqualizer(eqCanvas, isPlay, () => [
+  hasSeek.value ? playedPct.value / 100 : -1,
+  mini.value ? 10 : 20
+])
+const hasSeek = computed(() => !live || canRewind.value)
+const eqOpen = ref(false)
+const playerEl = ref(null)
+const eqActive = computed(() => (eq.on && eq.gains.some((g) => g)) || eq.loud)
 
 function isHlsUrl(u) {
   return typeof u === 'string' && (u.includes('.m3u8') || u.includes('/manifest/'))
@@ -961,6 +968,7 @@ onBeforeUnmount(() => {
 // the picture on screen now (JPEG bytes), for "what film is this?"
 defineExpose({
   togglePlay,
+  seekBy,
   captureFrame: () => frameOfVideo(videoEl.value),
   currentTime: () => videoEl.value?.currentTime || 0,
   setVolume: (v) => setVolume(v),
@@ -970,8 +978,14 @@ defineExpose({
 
 <template>
   <div
+    ref="playerEl"
     class="player"
-    :class="{ mini, floating, idle: !controlsShown && isPlay && !clipOpen && !subsOpen }"
+    :class="{
+      mini,
+      floating,
+      'eq-on': eq.style !== 'off' && hasSeek,
+      idle: !controlsShown && isPlay && !clipOpen && !subsOpen && !eqOpen
+    }"
     @mousemove="pokeControls"
     @mouseleave="controlsShown = !isPlay"
     @dblclick="toggleMini"
@@ -1002,7 +1016,7 @@ defineExpose({
       preload="auto"
     ></audio>
 
-    <canvas ref="eqCanvas" class="player-eq" :hidden="!eqEnabled || mini || floating"></canvas>
+    <canvas ref="eqCanvas" class="player-eq" :hidden="eq.style === 'off' || floating"></canvas>
 
     <div v-if="subText" class="player-subs">
       <span>{{ subText }}</span>
@@ -1194,21 +1208,23 @@ defineExpose({
             :path="mdiArrowExpandAll"
           />
         </button>
-        <button
-          v-if="!floating"
-          class="pbtn"
-          :class="{ on: eqEnabled }"
-          title="Эквалайзер"
-          @click.stop="toggleEq"
-        >
-          <svg-icon
-            type="mdi"
-            width="20"
-            height="20"
-            fill="currentColor"
-            :path="eqEnabled ? mdiEqualizer : mdiEqualizerOutline"
-          />
-        </button>
+        <div v-if="!floating" class="player-clip" @click.stop>
+          <button
+            class="pbtn"
+            :class="{ on: eqOpen || eqActive }"
+            title="Эквалайзер"
+            @click.stop="eqOpen = !eqOpen"
+          >
+            <svg-icon
+              type="mdi"
+              width="20"
+              height="20"
+              fill="currentColor"
+              :path="eqActive || eq.style !== 'off' ? mdiEqualizer : mdiEqualizerOutline"
+            />
+          </button>
+          <EqPanel v-if="eqOpen" :key="String(mini)" :dock-to="mini ? playerEl : null" />
+        </div>
         <button
           v-if="!floating"
           class="pbtn"
@@ -1230,39 +1246,6 @@ defineExpose({
     </div>
 
     <div class="player-bottom">
-      <div
-        v-if="!live || canRewind"
-        class="player-seek"
-        @click.stop="onSeekPointer"
-        @mousemove="onSeekPointer"
-        @mouseleave="onSeekPointer"
-      >
-        <div class="player-seek-track">
-          <div class="player-seek-buffered" :style="{ width: bufferedPct + '%' }"></div>
-          <div
-            v-show="hoverPct >= 0"
-            class="player-seek-hover"
-            :style="{ width: hoverPct + '%' }"
-          ></div>
-          <div
-            v-if="clipOpen && clipMode === 'range' && trimStart != null"
-            class="player-seek-trim"
-            :style="{
-              left: pctOf(trimStart) + '%',
-              width: (trimEnd != null ? pctOf(trimEnd) - pctOf(trimStart) : 0.6) + '%'
-            }"
-          ></div>
-          <div class="player-seek-fill" :style="{ width: playedPct + '%' }"></div>
-          <div class="player-seek-knob" :style="{ left: playedPct + '%' }"></div>
-        </div>
-        <video
-          ref="previewEl"
-          class="player-preview"
-          muted
-          :src="hlsActive ? undefined : url.src || undefined"
-        ></video>
-      </div>
-
       <div class="player-row">
         <button class="pbtn" title="Предыдущее" @click.stop="emit('prev')">
           <svg-icon type="mdi" width="24" height="24" fill="currentColor" :path="mdiSkipPrevious" />
@@ -1421,6 +1404,44 @@ defineExpose({
             :path="mini ? mdiFullscreen : mdiFullscreenExit"
           />
         </button>
+      </div>
+      <div
+        v-if="!live || canRewind"
+        class="player-seek"
+        @click.stop="onSeekPointer"
+        @mousemove="onSeekPointer"
+        @mouseleave="onSeekPointer"
+      >
+        <div class="player-seek-track">
+          <div class="player-seek-buffered" :style="{ width: bufferedPct + '%' }"></div>
+          <div
+            v-show="hoverPct >= 0"
+            class="player-seek-hover"
+            :style="{ width: hoverPct + '%' }"
+          ></div>
+          <div
+            v-if="clipOpen && clipMode === 'range' && trimStart != null"
+            class="player-seek-trim"
+            :style="{
+              left: pctOf(trimStart) + '%',
+              width: (trimEnd != null ? pctOf(trimEnd) - pctOf(trimStart) : 0.6) + '%'
+            }"
+          ></div>
+          <div
+            class="player-seek-fill"
+            :style="{
+              width: playedPct + '%',
+              backgroundSize: (playedPct > 0 ? 10000 / playedPct : 100) + '% 100%'
+            }"
+          ></div>
+          <div class="player-seek-knob" :style="{ left: playedPct + '%' }"></div>
+        </div>
+        <video
+          ref="previewEl"
+          class="player-preview"
+          muted
+          :src="hlsActive ? undefined : url.src || undefined"
+        ></video>
       </div>
     </div>
   </div>
@@ -1772,8 +1793,8 @@ defineExpose({
   left: 0;
   z-index: 2;
   width: 100%;
-  height: 33%;
-  max-height: 150px;
+  height: 46%;
+  max-height: 250px;
   pointer-events: none;
 }
 
@@ -1891,15 +1912,37 @@ defineExpose({
   bottom: 0;
   left: 0;
   z-index: 7;
-  padding: 6px 20px 16px;
+  padding: 6px 20px 2px;
   color: #fff;
   transition: opacity 0.25s ease;
 }
 
 .player-seek {
   position: relative;
-  padding: 11px 0;
+  padding: 9px 0 13px;
   cursor: pointer;
+  transition: opacity 0.25s ease;
+}
+
+/* with the visualizer on, the bar stays while the controls hide: the animation stands on it */
+.player.idle.eq-on .player-bottom {
+  opacity: 1;
+}
+
+.player.idle.eq-on .player-row {
+  opacity: 0;
+}
+
+.player.idle.eq-on .player-seek {
+  opacity: 0.85;
+}
+
+.player.idle.eq-on .player-seek-knob {
+  display: none;
+}
+
+.player-row {
+  transition: opacity 0.25s ease;
 }
 
 .player-seek-track {
@@ -1934,8 +1977,15 @@ defineExpose({
 }
 
 .player-seek-fill {
-  background: var(--accent);
-  box-shadow: 0 0 12px rgba(var(--accent-rgb), 0.7);
+  /* the equalizer's colours, spread over the whole bar (background-size is set inline) */
+  background: linear-gradient(
+    90deg,
+    var(--eq-c0, var(--accent)),
+    var(--eq-c1, var(--accent)),
+    var(--eq-c2, var(--accent))
+  );
+  background-repeat: no-repeat;
+  box-shadow: 0 0 12px var(--eq-c1, rgba(var(--accent-rgb), 0.7));
 }
 
 .player-seek-knob {
@@ -2266,7 +2316,6 @@ defineExpose({
 }
 
 .player.mini .player-quality,
-.player.mini .player-eq,
 .player.mini .player-title,
 .player.mini .player-vol,
 .player.mini .player-dl,
@@ -2282,7 +2331,20 @@ defineExpose({
 }
 
 .player.mini .player-bottom {
-  padding: 4px 10px 8px;
+  padding: 2px 10px 0;
+}
+
+.player.mini .player-seek {
+  padding: 9px 0 11px;
+}
+
+/* the visualizer's foot is the progress bar's line (its centre); it spans the whole player */
+.player.eq-on .player-eq {
+  bottom: 17px;
+}
+
+.player.mini.eq-on .player-eq {
+  bottom: 13px;
 }
 
 .player.mini .player-row {

@@ -6,6 +6,8 @@ const api = {
   play: (url, format) => ipcRenderer.invoke('yt-play', url, format),
   apiSearch: (url) => ipcRenderer.invoke('api-search', url),
   vkSearch: (query, offset) => ipcRenderer.invoke('vk-search', query, offset),
+  // recommendations: { kind: 'search' | 'mix' | 'channel', q | id, limit } -> items
+  recFetch: (req) => ipcRenderer.invoke('rec-fetch', req),
   shazam: (signature) => ipcRenderer.invoke('shazam-recognize', signature),
   shazamLink: (link) => ipcRenderer.invoke('shazam-link', link),
   instagramStatus: () => ipcRenderer.invoke('instagram-status'),
@@ -35,6 +37,9 @@ const api = {
   remoteStart: () => ipcRenderer.invoke('remote-start'),
   remoteStop: () => ipcRenderer.invoke('remote-stop'),
   remoteState: (state) => ipcRenderer.send('remote-state', state),
+  remoteLists: (lists) => ipcRenderer.send('remote-lists', lists),
+  remoteStatus: () => ipcRenderer.invoke('remote-status'),
+  remoteReset: () => ipcRenderer.invoke('remote-reset'),
   onRemoteCommand: (callback) => ipcRenderer.on('remote-cmd', (_e, command) => callback(command)),
   tvProbe: (items) => ipcRenderer.invoke('tv-probe', items),
   movieFind: (request) => ipcRenderer.invoke('movie-find', request),

@@ -26,8 +26,17 @@ import {
 } from './extras'
 import { countryGuideUrl, guideFor } from './epg'
 import { vkSearch } from './vk'
+import { createRecommender } from './recommend'
 import { closePip, openPip, pipBack, pipContentsId, pipState } from './pip'
-import { setRemoteState, startRemote, stopRemote } from './remote'
+import {
+  remoteStatus,
+  resetPairing,
+  resumeRemote,
+  setRemoteLists,
+  setRemoteState,
+  startRemote,
+  stopRemote
+} from './remote'
 import { loadChannels, loadPlaylist, probeStreams } from './tv'
 import {
   initInstagram,
@@ -167,6 +176,14 @@ function playInfo(info) {
     ladder,
     ladderAudio: audioOnly?.url || '',
     title: info.title || '',
+    // for the recommendations: what this video is about and whose it is
+    meta: {
+      channel: info.channel || info.uploader || '',
+      channelId: info.channel_id || '',
+      tags: (info.tags || []).slice(0, 20),
+      categories: info.categories || [],
+      duration: info.duration || 0
+    },
     userAgent: BROWSER_UA
   }
 }
@@ -397,10 +414,23 @@ function registerIpc() {
   ipcMain.on('pip-back', (_, state) => mainWin && pipBack(state, mainWin))
   ipcMain.on('pip-close', () => closePip())
 
-  // ---- the phone remote
-  ipcMain.handle('remote-start', () => startRemote((command) => toMain('remote-cmd', command)))
-  ipcMain.handle('remote-stop', () => stopRemote())
+  const fetchCandidates = createRecommender(ytDlpPath, BROWSER_UA)
+  ipcMain.handle('rec-fetch', (_, req) => fetchCandidates(req))
+
+  // ---- the phone remote (home network + internet link)
+  const remoteHandlers = {
+    command: (command) => toMain('remote-cmd', command),
+    search: (q) => fetchCandidates({ kind: 'search', q, limit: 24 })
+  }
+  ipcMain.handle('remote-start', () => startRemote(remoteHandlers))
+  ipcMain.handle('remote-stop', () => stopRemote(true))
+  ipcMain.handle('remote-status', async () =>
+    remoteStatus().on ? { ...(await startRemote(remoteHandlers)), ...remoteStatus() } : null
+  )
+  ipcMain.handle('remote-reset', () => resetPairing(remoteHandlers))
   ipcMain.on('remote-state', (_, state) => setRemoteState(state))
+  ipcMain.on('remote-lists', (_, lists) => setRemoteLists(lists))
+  resumeRemote(remoteHandlers)
 
   ipcMain.handle('vk-search', (_, query, offset) => vkSearch(query, Number(offset) || 0))
 

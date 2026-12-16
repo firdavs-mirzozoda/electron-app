@@ -13,6 +13,7 @@ import {
 import DownloadProgress from './DownloadProgress.vue'
 import SaveJobs from './SaveJobs.vue'
 import LibraryRow from './LibraryRow.vue'
+import RecSection from './RecSection.vue'
 import MovieFinder from './MovieFinder.vue'
 import SongFinder from './SongFinder.vue'
 import NavBar from './NavBar.vue'
@@ -25,6 +26,8 @@ import { useLibrary } from '../../composables/useLibrary'
 import { useRecordings } from '../../composables/useRecordings'
 import { useSearchHistory } from '../../composables/useSearchHistory'
 import { useShazam } from '../../composables/useShazam'
+import { useRecommendations } from '../../composables/useRecommendations'
+import { trackSearch, trackSong, trackWatch } from '../../lib/taste'
 import { useSites } from '../../composables/useSites'
 import { useTv } from '../../composables/useTv'
 import { fmtTime } from '../../lib/format'
@@ -33,6 +36,7 @@ import { scrapeSite } from '../../lib/scrape'
 
 const { activeSite, activeSiteId, sites } = useSites()
 const lib = useLibrary()
+const recs = useRecommendations()
 const { recordings, stop: stopRec, forget: forgetRec } = useRecordings()
 const { history, addToHistory } = useSearchHistory()
 const { pending, download } = useDownloads()
@@ -69,6 +73,8 @@ function searchFilm(text) {
 }
 const searching = ref(false) // a search is running: skeleton cards
 const loading = ref(false) // a video is being opened: blocking overlay
+const loadingItem = ref(null) // what is being opened (its cover and title on the overlay)
+let openSeq = 0 // a newer open (or Cancel) makes an older answer stale
 
 // hidden <webview> that loads a site's search page for DOM scraping
 const scraperEl = ref(null)
@@ -98,6 +104,7 @@ async function search(text) {
   const q = text.trim()
   if (!q) return
   addToHistory(q)
+  trackSearch(q)
   lastQuery.value = q
   closePlayer()
   videos.value = []
@@ -158,6 +165,7 @@ const {
   toast: shazamToast,
   toggle: toggleShazam
 } = useShazam(async (track) => {
+  trackSong(track)
   // start the search right away so the found track's video comes up
   mode.value = 'video'
   query.value = [track.artist, track.title].filter(Boolean).join(' ')
@@ -178,6 +186,13 @@ function rememberProgress(force = false) {
   if (!cur || cur.item.tv || (!force && Date.now() - progressSavedAt < 5000)) return
   progressSavedAt = Date.now()
   lib.saveProgress(cur.item, siteIdOf(cur.item), playback.time, playback.duration)
+  // the taste learns how much of it was watched
+  trackWatch(
+    { ...cur.item, siteId: siteIdOf(cur.item) },
+    cur.source.meta,
+    playback.time,
+    playback.duration
+  )
 }
 
 function closePlayer() {
@@ -193,9 +208,16 @@ function closePlayer() {
 const siteOf = (item) => sites.value.find((s) => s.id === item?.siteId) || activeSite.value
 const siteIdOf = (item) => item?.siteId || activeSiteId.value
 
+function cancelOpen() {
+  openSeq++
+  loading.value = false
+}
+
 async function openVideo(item) {
   if (!item || !item.id) return
   closePlayer()
+  const seq = ++openSeq
+  loadingItem.value = item
   loading.value = true
   let source
   try {
@@ -207,6 +229,7 @@ async function openVideo(item) {
       detailing: String(e?.message || e)
     }
   }
+  if (seq !== openSeq) return // cancelled, or another video was opened meanwhile
   loading.value = false
 
   if (!source || !source.success || !(source.master || source.video)) {
@@ -225,6 +248,7 @@ async function openVideo(item) {
     source: {
       title,
       poster: item.img || '',
+      meta: source.meta || null,
       subtitles: source.subtitles || [],
       // where it was left off last time
       startAt: lib.progressOf(item.id)?.time || 0,
@@ -328,27 +352,65 @@ function onPipClosed({ time, back }) {
 /* ------------------------------------------------------------------ *
  *  The phone remote (Settings -> "Связь с телефоном")
  * ------------------------------------------------------------------ */
-function onRemoteCommand({ cmd, url }) {
+function onRemoteCommand({ cmd, url, item, by }) {
   const player = playerRef.value
   if (cmd === 'toggle') player?.togglePlay()
+  else if (cmd === 'seek') player?.seekBy(by)
   else if (cmd === 'next') playNext()
   else if (cmd === 'prev') playRelative(-1)
   else if (cmd === 'vol-up') player?.setVolume(player.volume() + 0.1)
   else if (cmd === 'vol-down') player?.setVolume(player.volume() - 0.1)
   else if (cmd === 'open' && url) {
     mode.value = 'video'
-    openVideo({ id: url, title: '', img: '' })
+    openVideo(item?.id === url ? item : { id: url, title: '', img: '' })
   }
 }
+// what plays now, for the remote; the clock is sent at most once a second
+let remoteClockAt = 0
+let remoteKey = ''
 watchEffect(() => {
   const cur = current.value
+  const time = Math.floor(playback.time)
+  const key = `${cur?.item.id}|${playback.playing}`
+  if (key === remoteKey && Date.now() - remoteClockAt < 1000) return
+  remoteKey = key
+  remoteClockAt = Date.now()
   window.api.remoteState({
     title: cur?.source.title || '',
+    img: cur?.item.img || cur?.source.poster || '',
     // a video's page (a TV stream would not open in a phone's browser)
     link: cur && !cur.item.tv && /^https?:/.test(cur.item.id) ? cur.item.id : '',
     playing: playback.playing,
-    live: !!cur?.item.tv
+    live: !!cur?.item.tv,
+    time,
+    duration: Math.floor(playback.duration || 0)
   })
+})
+// the lists the remote can pick a video from
+const remoteItem = (it) => ({
+  id: it.id,
+  title: it.title || '',
+  img: it.img || '',
+  durations: it.durations || '',
+  channel: it.channel || '',
+  channelId: it.channelId || '',
+  siteId: it.siteId || ''
+})
+watchEffect(() => {
+  const web = (list) =>
+    list
+      .filter((it) => it && /^https?:/.test(it.id) && !it.tv)
+      .slice(0, 30)
+      .map(remoteItem)
+  const out = []
+  const add = (id, title, items) => items.length && out.push({ id, title, items })
+  add('results', lastQuery.value ? `Поиск «${lastQuery.value}»` : 'Результаты', web(videos.value))
+  add('progress', 'Продолжить просмотр', web(lib.progress.value))
+  add('queue', 'Очередь', web(lib.queue.value))
+  const recItems = [recs.state.hero, ...recs.state.rows.flatMap((r) => r.items)].filter(Boolean)
+  add('recs', 'Рекомендации', web(recItems))
+  add('later', 'Смотреть позже', web(lib.later.value))
+  window.api.remoteLists(out)
 })
 
 /* ------------------------------------------------------------------ *
@@ -362,6 +424,13 @@ const hasLibrary = computed(
 )
 const showFile = (file) => window.api.showInFolder(file)
 const pipBackNow = () => window.api.pipBack({})
+
+// the start screen shows: recommendations are rebuilt if old or the taste has moved
+watch(
+  () => mode.value === 'video' && !videos.value.length && !searching.value && !current.value,
+  (home) => home && recs.refreshIfNeeded(),
+  { immediate: true }
+)
 
 onMounted(() => {
   window.api.onPipClosed(onPipClosed)
@@ -442,6 +511,8 @@ onMounted(() => {
             </div>
           </div>
         </section>
+
+        <RecSection v-if="mode === 'video'" @open="openVideo" />
 
         <div class="library">
           <LibraryRow
@@ -555,9 +626,26 @@ onMounted(() => {
 
   <transition name="fade">
     <div v-if="loading" class="loading-overlay">
+      <!-- the cover, huge and blurred: the screen takes the video's colours -->
+      <div
+        v-if="loadingItem?.img"
+        class="loading-ambient"
+        :style="{ backgroundImage: `url(${loadingItem.img})` }"
+      ></div>
       <div class="loading-card">
-        <svg-icon type="mdi" class="spin" width="26" height="26" :path="mdiLoading" />
-        <span>Готовлю видео…</span>
+        <div class="loading-cover">
+          <img v-if="loadingItem?.img" :src="loadingItem.img" alt="" />
+          <div class="loading-shine"></div>
+          <div class="loading-eq">
+            <i v-for="n in 5" :key="n" :style="{ animationDelay: n * -0.17 + 's' }"></i>
+          </div>
+        </div>
+        <div class="loading-text">
+          <div class="loading-status">Готовлю видео<span class="loading-dots"></span></div>
+          <div v-if="loadingItem?.title" class="loading-title">{{ loadingItem.title }}</div>
+          <div class="loading-bar"><span></span></div>
+        </div>
+        <button class="loading-cancel" @click="cancelOpen">Отмена</button>
       </div>
     </div>
   </transition>
@@ -930,26 +1018,239 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(5, 6, 9, 0.55);
-  backdrop-filter: blur(6px);
+  overflow: hidden;
+  background: rgba(5, 6, 9, 0.62);
+  backdrop-filter: blur(14px) saturate(1.2);
+}
+
+.loading-ambient {
+  position: absolute;
+  inset: -20%;
+  background-position: center;
+  background-size: cover;
+  filter: blur(90px) saturate(1.6);
+  opacity: 0.45;
+  animation: loading-breathe 4s ease-in-out infinite;
+}
+
+@keyframes loading-breathe {
+  50% {
+    opacity: 0.3;
+    transform: scale(1.06);
+  }
 }
 
 .loading-card {
+  position: relative;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 14px;
-  padding: 16px 24px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-lg);
-  background: var(--surface);
-  box-shadow: var(--shadow-pop);
-  color: var(--text);
-  font-size: 14px;
-  font-weight: 500;
+  width: min(400px, 86vw);
+  padding: 18px 18px 16px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 26px;
+  background:
+    radial-gradient(120% 60% at 50% 0%, rgba(var(--accent-rgb), 0.18), transparent 70%),
+    rgba(16, 18, 24, 0.82);
+  box-shadow:
+    0 40px 100px rgba(0, 0, 0, 0.6),
+    0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+  color: #fff;
+  animation: loading-in 0.35s cubic-bezier(0.2, 0.9, 0.25, 1.15);
 }
 
-.loading-card .spin {
-  color: var(--accent);
+@keyframes loading-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.95);
+  }
+}
+
+.loading-cover {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 16px;
+  background: linear-gradient(135deg, rgba(var(--accent-rgb), 0.35), #1b1e27 60%);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.5);
+}
+
+.loading-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  filter: brightness(0.55) saturate(1.1);
+  transform: scale(1.04);
+  animation: loading-zoom 8s ease-in-out infinite alternate;
+}
+
+@keyframes loading-zoom {
+  to {
+    transform: scale(1.14);
+  }
+}
+
+/* a sheen sweeping over the cover */
+.loading-shine {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    105deg,
+    transparent 30%,
+    rgba(255, 255, 255, 0.16) 45%,
+    transparent 60%
+  );
+  background-size: 250% 100%;
+  animation: loading-shine 2.2s ease-in-out infinite;
+}
+
+@keyframes loading-shine {
+  from {
+    background-position: 130% 0;
+  }
+  to {
+    background-position: -130% 0;
+  }
+}
+
+/* the loader: equalizer bars in the player's colours */
+.loading-eq {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  height: 46px;
+  transform: translate(-50%, -50%);
+  filter: drop-shadow(0 0 12px rgba(var(--accent-rgb), 0.8));
+}
+
+.loading-eq i {
+  width: 8px;
+  height: 100%;
+  border-radius: 4px;
+  background: linear-gradient(
+    0deg,
+    var(--accent),
+    color-mix(in oklab, var(--accent), #ff3df2 55%) 60%,
+    #fff
+  );
+  transform-origin: bottom;
+  animation: loading-bar 0.9s ease-in-out infinite;
+}
+
+@keyframes loading-bar {
+  0%,
+  100% {
+    transform: scaleY(0.25);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.loading-text {
+  width: 100%;
+  margin-top: 14px;
+  text-align: center;
+}
+
+.loading-status {
+  color: rgba(255, 255, 255, 0.6);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.loading-dots::after {
+  content: '';
+  display: inline-block;
+  width: 1.2em;
+  text-align: left;
+  animation: loading-dots 1.2s steps(4) infinite;
+}
+
+@keyframes loading-dots {
+  0% {
+    content: '';
+  }
+  25% {
+    content: '.';
+  }
+  50% {
+    content: '..';
+  }
+  75% {
+    content: '...';
+  }
+}
+
+.loading-title {
+  display: -webkit-box;
+  margin-top: 6px;
+  overflow: hidden;
+  color: #fff;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.35;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/* an indeterminate line in the equalizer's colours */
+.loading-bar {
+  position: relative;
+  height: 3px;
+  margin-top: 14px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.loading-bar span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 40%;
+  border-radius: 3px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--accent),
+    color-mix(in oklab, var(--accent), #ff3df2 55%),
+    transparent
+  );
+  animation: loading-run 1.4s ease-in-out infinite;
+}
+
+@keyframes loading-run {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(250%);
+  }
+}
+
+.loading-cancel {
+  margin-top: 14px;
+  height: 32px;
+  padding: 0 18px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.75);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.loading-cancel:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
 }
 
 .toast {

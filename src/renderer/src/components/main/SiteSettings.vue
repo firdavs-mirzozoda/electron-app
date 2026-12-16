@@ -1,5 +1,5 @@
 <script setup>
-import { ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import SvgIcon from '@jamescoyle/vue-icon'
 import { mdiClose, mdiPencil, mdiPlus, mdiTrashCan } from '@mdi/js'
 import { useSites } from '../../composables/useSites'
@@ -15,29 +15,54 @@ const emit = defineEmits(['close'])
 const { sites, isBuiltin, canRemoveSite, saveSite, removeSite } = useSites()
 const tv = useTv()
 
-// "Связь с телефоном": a remote page on the home network, opened by the QR code
-const phone = ref(null) // { url, qr } while it is on
+// "Связь с телефоном": the phone app pairs by the QR code and works as a remote over
+// the internet; the phone's camera opens the same remote as a page on the home network
+const phone = ref(null) // { url, qr, code, online } while it is on
 const phoneBusy = ref(false)
 const phoneError = ref('')
-async function togglePhone() {
+const copied = ref(false)
+const errText = (e) =>
+  String(e?.message || e).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')
+async function phoneAction(fn) {
   phoneError.value = ''
   phoneBusy.value = true
   try {
+    await fn()
+  } catch (e) {
+    phoneError.value = errText(e)
+  } finally {
+    phoneBusy.value = false
+  }
+}
+const togglePhone = () =>
+  phoneAction(async () => {
     if (phone.value) {
       await window.api.remoteStop()
       phone.value = null
     } else {
       phone.value = await window.api.remoteStart()
     }
-  } catch (e) {
-    phoneError.value = String(e?.message || e).replace(
-      /^Error invoking remote method '[^']+':\s*(Error:\s*)?/,
-      ''
-    )
-  } finally {
-    phoneBusy.value = false
-  }
+  })
+const resetPhone = () =>
+  phoneAction(async () => {
+    phone.value = await window.api.remoteReset()
+  })
+function copyCode() {
+  navigator.clipboard.writeText(phone.value.code)
+  copied.value = true
+  setTimeout(() => (copied.value = false), 1500)
 }
+// it stays on across restarts: show it as it is; the online mark refreshes while open
+let statusTimer = 0
+onMounted(async () => {
+  phone.value = await window.api.remoteStatus().catch(() => null)
+  statusTimer = setInterval(async () => {
+    if (!phone.value) return
+    const s = await window.api.remoteStatus().catch(() => null)
+    if (s && phone.value) phone.value.online = s.online
+  }, 3000)
+})
+onBeforeUnmount(() => clearInterval(statusTimer))
 
 // M3U playlists of the user's own for the TV section
 const plUrl = ref('')
@@ -163,20 +188,40 @@ async function testSite() {
           <div class="pl-head">
             <strong>Связь с телефоном</strong>
             <span>
-              Телефон в той же Wi-Fi сети становится пультом: что играет, пауза, следующее,
-              громкость, открыть ссылку на компьютере или досмотреть видео на телефоне.
+              Телефон становится пультом — через интернет, откуда угодно (мобильный интернет, другой
+              Wi-Fi): что играет, пауза, перемотка, громкость, выбрать видео из списков компьютера
+              или найти новое, досмотреть на телефоне. Связь зашифрована: без этого QR-кода никто не
+              подключится.
             </span>
           </div>
           <div v-if="phone" class="phone-on">
             <img :src="phone.qr" alt="QR-код" />
             <div>
-              <p>Наведи камеру телефона на код или открой адрес:</p>
-              <code>{{ phone.url }}</code>
-              <p class="phone-hint">
-                Если Windows спросит про доступ к сети, разреши для частных сетей.
+              <p class="phone-status" :class="{ on: phone.online }">
+                <i></i>{{ phone.online ? 'Связь через интернет есть' : 'Подключаюсь к интернету…' }}
+              </p>
+              <p>
+                В приложении на телефоне: кнопка с ноутбуком → <b>«Сканировать QR-код»</b>. Или
+                вставь код связи:
+              </p>
+              <code class="phone-code" :title="phone.code" @click="copyCode">{{
+                copied ? 'Скопировано' : phone.code
+              }}</code>
+              <p v-if="phone.url" class="phone-hint">
+                Без приложения: обычная камера телефона откроет пульт в браузере (только в той же
+                Wi-Fi сети, адрес {{ phone.url.replace(/\?.*$/, '') }}).
               </p>
             </div>
           </div>
+          <button
+            v-if="phone"
+            class="btn"
+            :disabled="phoneBusy"
+            title="Старые подключения перестанут работать"
+            @click="resetPhone"
+          >
+            Новый код
+          </button>
           <button
             class="btn"
             :class="{ primary: !phone }"
@@ -544,6 +589,34 @@ async function testSite() {
   margin: 8px 0;
   font-size: 12px;
   word-break: break-all;
+}
+
+.phone-status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 6px;
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.phone-status i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #e0a03f;
+}
+
+.phone-status.on i {
+  background: #3fbf6f;
+  box-shadow: 0 0 8px #3fbf6f;
+}
+
+.phone-code {
+  cursor: pointer;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--surface-3, rgba(255, 255, 255, 0.06));
 }
 
 .phone-hint {

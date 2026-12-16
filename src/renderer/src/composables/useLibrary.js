@@ -1,5 +1,6 @@
 import { ref } from 'vue'
 import { loadJSON, save } from '../lib/storage'
+import { trackLater } from '../lib/taste'
 
 // The user's own lists: where each video was left off ("continue watching"), the
 // videos put aside for later, and the queue of what plays next.
@@ -66,6 +67,7 @@ function forgetProgress(id) {
 const isLater = (id) => later.value.some((x) => x.id === id)
 
 function toggleLater(item, siteId) {
+  if (!isLater(item.id)) trackLater(item)
   later.value = isLater(item.id)
     ? later.value.filter((x) => x.id !== item.id)
     : [pick(item, siteId), ...later.value]

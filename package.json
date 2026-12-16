@@ -1,6 +1,6 @@
 {
   "name": "media",
-  "version": "3.10.2",
+  "version": "3.20.0",
   "description": "An Electron application with Vue",
   "main": "./out/main/index.js",
   "author": "mirzozodaf55@gmail.com",
@@ -25,7 +25,8 @@
     "@jamescoyle/vue-icon": "^0.1.2",
     "@mdi/js": "^7.4.47",
     "hls.js": "^1.6.16",
-    "qrcode": "^1.5.4"
+    "qrcode": "^1.5.4",
+    "tweetnacl": "^1.0.3"
   },
   "devDependencies": {
     "@electron-toolkit/eslint-config": "^2.1.0",
